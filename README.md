@@ -1,0 +1,145 @@
+# Web Shell MCP
+
+让 AI（MCP 客户端）通过浏览器控制 Web 端堡垒机里的 shell。
+
+通用设计：**不依赖任何堡垒机厂商协议**，按页面渲染方式分层适配市面上常见的 Web 终端：
+
+| 终端实现 | 典型产品 | 识别方式 | 模式 |
+| --- | --- | --- | --- |
+| xterm.js（实例可达） | JumpServer Luna/Koko、Teleport、ttyd/GoTTY、Sshwifty、行云、齐治等大多数堡垒机 | 从 `.xterm` 元素做对象图 BFS（全局 `window.term`、Vue `__vue__`、React fiber、Angular `__ngContext__`、任意 expando），校验实例归属 | `instance` |
+| xterm.js（实例不可达） | 同上的少数打包方式 / 非标准渲染 | `.xterm-rows` / 无障碍树 DOM 抓屏 + 合成 xterm 内部事件 | `dom` |
+| 自研 Canvas2D 终端 | 云桌面类平台（如 xcloud 等，SSH 以 `fillText` 逐字符画布渲染，私有 WebSocket 协议） | hook `fillText/clearRect/fillRect/drawImage/putImageData` 重建文本网格（含 CJK 宽字符、drawImage 滚动复制） | `canvas` |
+| hterm | Chromium Secure Shell 系、部分嵌入 hterm 的堡垒机 | 扫描 `<x-screen>`/`<x-row>`（含 shadow DOM） | `hterm` |
+
+输入同理：xterm 实例走 `coreService.triggerDataEvent`；canvas/hterm 向页面自己的隐藏 textarea 合成 `keydown/keypress/keyup`（带 `keyCode/which/charCode`，遵循 `preventDefault` 语义），并自动定位焦点元素/隐藏输入框。
+
+## 架构
+
+```
+AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS bridge 127.0.0.1:47653）
+                         ▲ WebSocket（token 握手，扩展主动外连）
+                         │
+                 Chrome 扩展 background (service worker)
+                         │ chrome.runtime.Port（每个 frame 一个）
+                 Chrome 扩展 content script（isolated world）
+                         │ window.postMessage
+                 Chrome 扩展 page-hook（MAIN world）
+                         │
+      xterm.js 实例 / xterm DOM / Canvas2D 文本模型 / hterm <x-screen>
+```
+
+- **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展选项页填入同一组值。
+- **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
+- **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
+- **输入**：xterm 实例直接调 `coreService.triggerDataEvent(data, true)`（内部用户输入路径）；xterm DOM 兜底按 xterm 源码规则合成 `input(insertText)` + 带 `keyCode` 的 `keydown`；canvas/hterm 合成完整键盘序列到隐藏 textarea。
+- **读屏**：xterm 用 `buffer.active` 重建逻辑行（合并 `isWrapped`，带光标/alt screen）；canvas 用 hook 到的绘制模型按字体度量反推列网格；hterm 读行元素。
+- **命令完成判定**：`run_command` 把任意命令（含多行）base64 成一行
+  `eval "$(printf %s '<b64>' | base64 -d)"; echo __WSM_<id>__$?`
+  发送，轮询屏幕直到标记出现，解析退出码并从 scrollback 截出输出。标记/回显行跨越物理行折断（canvas/hterm 终端没有逻辑行）时有专门的拼接匹配；需要 bash/zsh/ash + `base64`（Linux 堡垒机标配）。
+
+## 扩展弹窗
+
+点击浏览器工具栏里的 **Web Shell MCP** 图标（绿色 `>_`）弹出窗口：
+
+- 顶部：状态点（绿=已连上 MCP server、黄=已配置等待 server、红=未配对）+ 状态文字 + 刷新按钮
+- 当前页面：当前标签页标题与 URL、已注入的页面框架数、探测到的终端总数
+- 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm`）、终端 id、`cols×rows`、`alt`/`hidden` 标记
+- 设置：直接在弹窗里填端口和 Token（同 `~/.web-shell-mcp/config.json`）点保存，扩展立刻重连；底部「选项页 ↗」打开完整选项页
+
+页面本身不做任何 UI 注入。
+
+## 安装
+
+### 从 Release 安装（免构建）
+
+到 [Releases](../../releases) 下载对应版本：
+
+- **`web-shell-mcp-extension-vX.Y.Z.zip`**：解压后，Chrome/Edge（≥ 120）打开 `chrome://extensions` → 开启开发者模式 → **加载已解压的扩展程序** → 选择解压出来的目录。建议把扩展固定到工具栏（点击 `>_` 图标弹出状态窗口）。
+- **`web-shell-mcp-server-vX.Y.Z.zip`**：解压到任意目录（已内置运行依赖，无需 `npm install`，需要 Node.js ≥ 20）。MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "web-shell": {
+      "command": "node",
+      "args": ["/解压目录/web-shell-mcp-server-vX.Y.Z/dist/index.js"]
+    }
+  }
+}
+```
+
+- `SHA256SUMS.txt`：两个包的校验和。
+
+配对：客户端启动一次 server 后生成 `~/.web-shell-mcp/config.json`（含 `port`、`token`）；点击扩展图标，在弹出的窗口「设置」区填入 `port` 和 `token` 保存，状态点变绿（`已连接 127.0.0.1:<port>`）即成功。之后打开任意堡垒机终端标签页，让 AI 调 `list_sessions`。
+
+### 源码构建（开发）
+
+```bash
+npm install
+npm run build
+```
+
+1. Chrome/Edge（≥ 120）打开 `chrome://extensions` → 开发者模式 → **加载已解压的扩展程序** → 选 `packages/extension`。
+2. 在 MCP 客户端配置里加入（路径按实际修改）：
+
+```json
+{
+  "mcpServers": {
+    "web-shell": {
+      "command": "node",
+      "args": ["/Users/a5580/dev/web-shell-mcp/packages/mcp-server/dist/index.js"]
+    }
+  }
+}
+```
+
+3. 客户端启动一次 server 后，`~/.web-shell-mcp/config.json` 会生成（含 `port`、`token`）。
+4. 点击工具栏扩展图标，在弹窗「设置」里（或选项页）粘贴 `port` 和 `token` 保存，状态点变绿即配对成功。
+5. 打开任意堡垒机终端标签页，让 AI 调 `list_sessions`。
+
+打包发布产物：`npm run package`（输出到 `dist-release/`）。
+
+## MCP 工具
+
+| 工具 | 作用 |
+| --- | --- |
+| `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回会话 id |
+| `read_screen` | 读屏（默认可见区，`scrollback=true` 含历史）；返回光标、`alt_screen` 等元信息 |
+| `run_command` | 执行 shell 命令，返回 `{exit_code, timed_out, truncated, output}`；超时自动补 Ctrl+C |
+| `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
+| `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`） |
+
+工作流：`list_sessions` → `read_screen` → `run_command`；卡在交互界面时 `send_input` + `read_screen`。
+
+## 限制与注意
+
+- `run_command` 需要 shell 处在普通提示符（`alt_screen=true` 表示 vim/less/top 之类全屏程序，会直接报错提示先退出）。canvas/hterm 模式拿不到 alt screen 状态，全屏程序里请用 `send_input` + `read_screen`。
+- canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。
+- canvas 终端输入依赖页面处理合成键盘事件（绝大多数 jQuery/原生监听器都会处理；若页面校验 `isTrusted` 则无效——目前未见到此类堡垒机）。
+- 云桌面（RDP/VNC 位图模式，`putImageData`/`drawImage` 整屏位图）不是文本终端，不做文本重建，不支持。
+- 输出超过终端 scrollback 容量（xterm 默认 1000 行左右）会被截断（`truncated: true`）；canvas/hterm 只有当前视口。
+- xterm DOM 兜底模式没有光标、没有 scrollback；后台标签页里 xterm DOM 渲染器可能不刷新导致抓屏滞后——实例模式不受影响。
+- MV3 service worker 靠 WebSocket 心跳 + 重连保活，server 未启动时扩展每 2 秒重试。
+- 修改 `packages/extension` 代码后需 `npm run build` 并在 `chrome://extensions` 里点重新加载（`manifest.json` 需要 Chrome/Edge ≥ 120）。
+
+## 安全
+
+- 桥只监听 `127.0.0.1`，连接需 token（`hello` 握手，sha256 常数时间比较）；token 存于 `~/.web-shell-mcp/config.json`（0600）。
+- 扩展权限：`host_permissions: <all_urls>`（为了覆盖任意堡垒机域名）；如只需固定几台，把 `manifest.json` 里的 `matches`/`host_permissions` 收窄到对应域名即可。
+- 建议客户端侧按需确认高危命令；所有经桥的命令天然出现在终端回显里，便于审计。
+
+## 测试
+
+```bash
+npm test              # = build + smoke + e2e:page + e2e:canvas + e2e:ext
+npm run smoke         # MCP server + 假浏览器客户端（协议/哨兵/超时/按键）
+npm run e2e:page      # headless Chrome + 真 xterm.js 6 测 page-hook（三种发现路径、DOM 兜底、换行合并、alt screen）
+npm run e2e:canvas    # headless Chrome + canvas 终端复刻页（xcloud 画法：逐字符 fillText、宽字符、光标、drawImage 复制）+ hterm 复刻页
+npm run e2e:ext       # 全栈：真 Chrome 加载扩展（CDP Extensions.loadUnpacked）+ 真 MCP server + xterm 页与 canvas 页两个会话全流程
+```
+
+`e2e:page` / `e2e:canvas` / `e2e:ext` 需要 macOS 上的 Google Chrome（或 `CHROME=/path/to/chrome`）。
+
+## License
+
+[MIT](LICENSE)

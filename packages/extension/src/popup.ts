@@ -1,0 +1,129 @@
+// Extension action popup: bridge status, active page info, all detected
+// terminals across tabs/frames, and inline pairing settings.
+(() => {
+  const $ = (id: string) => document.getElementById(id) as HTMLElement;
+  const dot = $('dot');
+  const statusEl = $('status');
+  const pageTitle = $('page-title');
+  const pageUrl = $('page-url');
+  const statsEl = $('stats');
+  const termList = $('term-list');
+  const termCount = $('term-count');
+  const portEl = $('port') as HTMLInputElement;
+  const tokenEl = $('token') as HTMLInputElement;
+  const saveEl = $('save') as HTMLButtonElement;
+  const msgEl = $('msg');
+  const refreshEl = $('refresh') as HTMLButtonElement;
+  const optionsEl = $('options') as HTMLButtonElement;
+
+  interface PopupTerm {
+    id: string;
+    mode: string;
+    cols: number;
+    rows: number;
+    altScreen: boolean;
+    visible: boolean;
+  }
+  interface PopupFrame {
+    tabId: number;
+    frameId: number;
+    url: string;
+    title: string;
+    terminals: PopupTerm[];
+  }
+  interface PopupData {
+    connected: boolean;
+    configured: boolean;
+    port: number;
+    frames: PopupFrame[];
+  }
+
+  function el(tag: string, cls?: string, text?: string): HTMLElement {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function renderState(d: PopupData): void {
+    const state = d.connected ? 'ok' : d.configured ? 'wait' : 'off';
+    dot.className = 'dot ' + state;
+    statusEl.textContent = d.connected
+      ? `已连接 127.0.0.1:${d.port}`
+      : d.configured
+        ? `等待 MCP server（127.0.0.1:${d.port}）`
+        : '未配置：在下方填入 port 和 token';
+    statusEl.title = statusEl.textContent;
+    const frames = (d.frames || []).filter((f) => f.terminals && f.terminals.length);
+    const total = frames.reduce((a, f) => a + f.terminals.length, 0);
+    statsEl.textContent = `已注入 ${d.frames.length} 个页面框架 · 探测到 ${total} 个终端`;
+    termCount.textContent = String(total);
+    termList.textContent = '';
+    if (!total) {
+      termList.appendChild(el('div', 'empty', d.frames.length ? '未探测到终端。打开堡垒机会话页后会自动出现。' : '等待页面加载…'));
+      return;
+    }
+    frames.sort((a, b) => a.tabId - b.tabId || a.frameId - b.frameId);
+    for (const f of frames) {
+      const card = el('div', 'frame');
+      const t = el('div', 'frame-title', f.title || '(无标题)');
+      t.title = f.title || '';
+      const u = el('div', 'frame-url', f.url || '');
+      u.title = f.url || '';
+      card.append(t, u);
+      for (const term of f.terminals) {
+        const row = el('div', 'term');
+        row.append(el('span', 'tag ' + term.mode, term.mode), el('span', 'tid', term.id), el('span', 'dims', term.cols && term.rows ? `${term.cols}×${term.rows}` : '?'));
+        if (term.altScreen) row.appendChild(el('span', 'flag', 'alt'));
+        if (!term.visible) row.appendChild(el('span', 'flag dim', 'hidden'));
+        card.appendChild(row);
+      }
+      termList.appendChild(card);
+    }
+  }
+
+  function refresh(): void {
+    try {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const t = tabs && tabs[0];
+        if (!t) return;
+        pageTitle.textContent = t.title || '(无标题)';
+        pageUrl.textContent = t.url || '';
+        pageUrl.title = t.url || '';
+      });
+    } catch {}
+    try {
+      chrome.runtime.sendMessage({ type: 'popup' }, (d: PopupData) => {
+        if (chrome.runtime.lastError || !d) return;
+        renderState(d);
+      });
+    } catch {}
+  }
+
+  chrome.storage.local.get(['port', 'token'], (r) => {
+    if (!portEl.value) portEl.value = r.port ? String(r.port) : '47653';
+    if (!tokenEl.value) tokenEl.value = r.token ? String(r.token) : '';
+  });
+
+  saveEl.addEventListener('click', () => {
+    const port = Number(portEl.value) || 47653;
+    const token = tokenEl.value.trim();
+    chrome.storage.local.set({ port, token }, () => {
+      msgEl.textContent = '已保存';
+      setTimeout(() => {
+        msgEl.textContent = '';
+        refresh();
+      }, 900);
+      refresh();
+    });
+  });
+
+  refreshEl.addEventListener('click', refresh);
+  optionsEl.addEventListener('click', () => {
+    chrome.runtime.openOptionsPage();
+    window.close();
+  });
+
+  refresh();
+  setInterval(refresh, 1500);
+})();
