@@ -394,6 +394,127 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       s = await snap(iid);
       log('I3 sentinel wrapper works via input events', s && s.text.includes('i-wrapped') && s.text.includes('__WSM_cab789__0'), s && s.text);
     }
+
+    // ---------- xcloud-style replica: related-structure DOM with a decoy input before the hidden cursorInput textarea, document-level handlers ----------
+    const xHost = document.createElement('div');
+    xHost.className = 'c-relative';
+    xHost.style.cssText = 'position:relative;width:800px;height:432px';
+    const xWrap = document.createElement('div');
+    xWrap.className = 'display-wrap ssh';
+    const xDisplay = document.createElement('div');
+    xDisplay.className = 'display html5';
+    const xCanvas = document.createElement('canvas');
+    xCanvas.width = 80 * 10;
+    xCanvas.height = 24 * 18;
+    xDisplay.appendChild(xCanvas);
+    xWrap.appendChild(xDisplay);
+    const xWb = document.createElement('div');
+    xWb.className = 'whiteboard_text_container';
+    const xWbInput = document.createElement('input');
+    xWbInput.id = 'whiteboard_text';
+    xWbInput.className = 'whiteboard_text';
+    xWbInput.placeholder = '请输入';
+    xWb.appendChild(xWbInput);
+    const xHidden = document.createElement('div');
+    xHidden.className = 'hidden-input-div';
+    const xTa = document.createElement('textarea');
+    xTa.className = 'cursorInput';
+    xTa.setAttribute('autocomplete', 'off');
+    xTa.style.cssText = 'position:absolute;left:-9999px;top:0';
+    xHidden.appendChild(xTa);
+    xHost.append(xWrap, xWb, xHidden);
+    document.getElementById('stage').appendChild(xHost);
+    const XPROMPT = '[root@x ~]# ';
+    let xlines = ['Welcome to the xcloud replica', 'Last login: Tue Dec 22 10:00:00 2026 from 10.0.0.2'];
+    let xcur = '';
+    const xCtx = xCanvas.getContext('2d');
+    function xdraw() {
+      xCtx.clearRect(0, 0, xCanvas.width, xCanvas.height);
+      xCtx.font = '15px monospace';
+      xCtx.textBaseline = 'top';
+      const rows = xlines.concat([XPROMPT + xcur]).slice(-24);
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r], y = r * 18;
+        if (!row) continue;
+        xCtx.fillStyle = 'rgb(0,0,0)';
+        xCtx.fillRect(0, y - 1, Math.max(10, row.length * 10), 18);
+        xCtx.fillStyle = 'rgb(240,240,240)';
+        for (let c = 0; c < row.length; c++) {
+          if (row[c] !== ' ') xCtx.fillText(row[c], c * 10, y + 2);
+        }
+      }
+    }
+    function xexec(cmd) {
+      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
+      let real = cmd, id = null;
+      if (m) {
+        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
+        id = m[2];
+      }
+      let exit = 0; const o = [];
+      for (const line of real.split('\n')) {
+        if (line.startsWith('echo ')) o.push(line.slice(5));
+        else if (line === 'fail') { o.push('boom'); exit = 1; }
+        else if (line.trim()) o.push('ran: ' + line);
+      }
+      for (const l of o) xlines.push(l);
+      if (id) xlines.push('__WSM_' + id + '__' + exit);
+      xdraw();
+    }
+    // xcloud-style guards: document-level listeners, and INPUT/TEXTAREA targets
+    // are ignored unless they are the cursorInput textarea.
+    function xAllowed(t) {
+      if (!t || !t.tagName) return true;
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') return (t.className || '').includes('cursorInput');
+      return true;
+    }
+    function xInScope(t) {
+      return t === xCanvas || t === xTa || (t && xHost.contains(t));
+    }
+    document.addEventListener('keydown', (e) => {
+      if (!xInScope(e.target) || !xAllowed(e.target)) return;
+      const k = e.which || e.keyCode;
+      if (e.ctrlKey && k === 67) { e.preventDefault(); xcur = ''; xlines.push('^C'); xdraw(); return; }
+      if (k === 13) { e.preventDefault(); const cmd = xcur; xcur = ''; xlines.push(XPROMPT + cmd); xexec(cmd); return; }
+      if (k === 8) { e.preventDefault(); xcur = xcur.slice(0, -1); xdraw(); return; }
+      if (k === 9) { e.preventDefault(); xcur += '\t'; xdraw(); return; }
+      if (e.key && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        xcur += e.key;
+        xdraw();
+      }
+    });
+    document.addEventListener('keypress', (e) => {
+      if (!xInScope(e.target) || !xAllowed(e.target)) return;
+      if (e.ctrlKey) return;
+      const ch = String.fromCharCode(e.which || e.charCode || e.keyCode);
+      if (!ch || ch < ' ') return;
+      xcur += ch;
+      xdraw();
+    });
+    xdraw();
+    await sleep(30);
+    r = await rpc('list');
+    let xid = null;
+    for (const c of (r.result.terminals || []).filter((x) => x.mode === 'canvas')) {
+      const sn = await snap(c.id);
+      if (sn && sn.text.includes('[root@x ~]#')) { xid = c.id; break; }
+    }
+    log('X1 xcloud-layout canvas discovered', !!xid, r.result.terminals);
+    if (xid) {
+      const xin = await rpc('input', { id: xid, data: 'echo xcloud-ok\r' });
+      await sleep(60);
+      s = await snap(xid);
+      log('X2 keys reach document handlers with cursorInput target', s && s.text.split('\n').some((l) => l.trim() === 'xcloud-ok'), { input: xin, text: s && s.text });
+      log('X2b no duplicate delivery (keypress skipped after preventDefault)', s && s.text.split('\n').filter((l) => l.trim() === 'xcloud-ok').length === 1 && !s.text.includes('eecchhoo'), s && s.text);
+      log('X2c decoy whiteboard input untouched', xWbInput.value === '', xWbInput.value);
+      const xb64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo x-wrapped')));
+      const xw = 'eval "$(printf %s \'' + xb64 + '\' | base64 -d)"; echo __WSM_fed321__$?';
+      await rpc('input', { id: xid, data: xw + '\r' });
+      await sleep(60);
+      s = await snap(xid);
+      log('X3 sentinel wrapper works on xcloud-layout terminal', s && s.text.includes('x-wrapped') && s.text.includes('__WSM_fed321__0'), s && s.text);
+    }
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
   }

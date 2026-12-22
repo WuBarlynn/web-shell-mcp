@@ -216,7 +216,14 @@ const raw = await Promise.race([
 clearTimeout(killTimer);
 child.kill('SIGKILL');
 server.close();
-fs.rmSync(profile, { recursive: true, force: true });
+try {
+  fs.rmSync(profile, { recursive: true, force: true });
+} catch {
+  await new Promise((r) => setTimeout(r, 400));
+  try {
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  } catch {}
+}
 
 if (!raw) {
   console.error('No result received from test page.\nstderr tail:', stderr.slice(-1000));
