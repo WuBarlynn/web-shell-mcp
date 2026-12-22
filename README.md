@@ -28,10 +28,11 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
       xterm.js 实例 / xterm DOM / Canvas2D 文本模型 / hterm <x-screen>
 ```
 
-- **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展选项页填入同一组值。
+- **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
+- **多客户端**：同一端口只有一个 server 进程当 owner；其它 MCP 客户端再拉起 server 时自动以 proxy 身份接入同一个 bridge（工具照常可用），owner 退出后 proxy 会自动接管端口，浏览器无缝重连。
 - **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
 - **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
-- **输入**：xterm 实例直接调 `coreService.triggerDataEvent(data, true)`（内部用户输入路径）；xterm DOM 兜底按 xterm 源码规则合成 `input(insertText)` + 带 `keyCode` 的 `keydown`；canvas/hterm 合成完整键盘序列到隐藏 textarea。
+- **输入**：xterm 实例直接调 `coreService.triggerDataEvent(data, true)`（内部用户输入路径）；xterm DOM 兜底按 xterm 源码规则合成 `input(insertText)` + 带 `keyCode` 的 `keydown`；canvas/hterm 合成**完整真实按键序列**到隐藏 textarea —— `keydown → keypress → 更新 textarea.value + input 事件 → keyup`（`keyCode/which/charCode/code` 齐全、`composed: true` 可穿 shadow DOM、遵循 `preventDefault`），兼容只认 keypress 的老式处理器和只认 input 事件的 textarea 处理器。
 - **读屏**：xterm 用 `buffer.active` 重建逻辑行（合并 `isWrapped`，带光标/alt screen）；canvas 用 hook 到的绘制模型按字体度量反推列网格；hterm 读行元素。
 - **命令完成判定**：`run_command` 把任意命令（含多行）base64 成一行
   `eval "$(printf %s '<b64>' | base64 -d)"; echo __WSM_<id>__$?`

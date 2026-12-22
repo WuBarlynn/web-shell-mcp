@@ -1,18 +1,26 @@
 {
   "manifest_version": 3,
   "name": "Web Shell MCP Bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Exposes xterm.js terminals on web pages (web bastion hosts, ttyd, etc.) to the local Web Shell MCP server.",
   "minimum_chrome_version": "120",
-  "permissions": ["storage"],
-  "host_permissions": ["<all_urls>"],
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "dist/background.js"
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["dist/page-hook.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "dist/page-hook.js"
+      ],
       "run_at": "document_start",
       "all_frames": true,
       "match_about_blank": true,
@@ -20,8 +28,12 @@
       "world": "MAIN"
     },
     {
-      "matches": ["<all_urls>"],
-      "js": ["dist/content.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "dist/content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true,
       "match_about_blank": true,

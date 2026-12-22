@@ -7,15 +7,19 @@ import { registerTools } from './tools.js';
 
 const { config, path } = loadConfig();
 const bridge = new Bridge(config.port, config.token);
+let mode: string;
 try {
-  await bridge.start();
+  mode = await bridge.start();
 } catch (e: any) {
-  console.error(`[web-shell-mcp] failed to listen on 127.0.0.1:${config.port}: ${e?.message || e}`);
-  console.error('[web-shell-mcp] is another instance already running?');
+  console.error(`[web-shell-mcp] failed to start bridge on 127.0.0.1:${config.port}: ${e?.message || e}`);
   process.exit(1);
 }
-console.error(`[web-shell-mcp] bridge listening on ws://127.0.0.1:${config.port}`);
-console.error(`[web-shell-mcp] config: ${path} — paste port + token into the extension options page`);
+if (mode === 'proxy') {
+  console.error(`[web-shell-mcp] another server instance already owns ws://127.0.0.1:${config.port}; attached as proxy`);
+} else {
+  console.error(`[web-shell-mcp] bridge listening on ws://127.0.0.1:${config.port}`);
+}
+console.error(`[web-shell-mcp] config: ${path} — paste port + token into the extension popup settings`);
 
 const server = new McpServer(
   { name: 'web-shell-mcp', version: '0.1.0' },

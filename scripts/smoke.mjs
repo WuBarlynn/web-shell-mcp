@@ -99,17 +99,33 @@ const shell = {
   },
 };
 
-let fakeWs;
-function startFakeBrowser(port, token) {
+let fakeWs = null;
+let fakeStop = false;
+const fakeCfg = { port: 0, token: '' };
+
+function connectFakeBrowser() {
   return new Promise((resolve, reject) => {
-    fakeWs = new WebSocket(`ws://127.0.0.1:${port}`);
-    fakeWs.on('error', reject);
-    fakeWs.on('open', () => fakeWs.send(JSON.stringify({ type: 'hello', token })));
-    fakeWs.on('message', (raw) => {
+    let welcomed = false;
+    const ws = new WebSocket(`ws://127.0.0.1:${fakeCfg.port}`);
+    fakeWs = ws;
+    ws.on('error', (e) => {
+      if (!welcomed) reject(e);
+    });
+    ws.on('close', () => {
+      if (!fakeStop) setTimeout(() => connectFakeBrowser().catch(() => {}), 250);
+    });
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', token: fakeCfg.token })));
+    ws.on('message', (raw) => {
       const m = JSON.parse(String(raw));
-      if (m.type === 'welcome') return resolve();
+      if (m.type === 'welcome') {
+        if (!welcomed) {
+          welcomed = true;
+          resolve();
+        }
+        return;
+      }
       if (m.type !== 'req') return;
-      const reply = (ok, result, error) => fakeWs.send(JSON.stringify({ type: 'res', id: m.id, ok, result, error }));
+      const reply = (ok, result, error) => ws.send(JSON.stringify({ type: 'res', id: m.id, ok, result, error }));
       try {
         if (m.method === 'list') {
           reply(true, {
@@ -179,7 +195,9 @@ try {
   const noBrowser = await client.callTool({ name: 'list_sessions', arguments: {} });
   assert(noBrowser.isError === true && /No browser is connected/.test(noBrowser.content[0].text), 'list_sessions reports missing browser');
 
-  await startFakeBrowser(port, token);
+  fakeCfg.port = port;
+  fakeCfg.token = token;
+  await connectFakeBrowser();
   const listRes = await client.callTool({ name: 'list_sessions', arguments: {} });
   const listText = listRes.content[0].text;
   assert(!listRes.isError && listText.includes('c1:1:0:t1') && listText.includes('JumpServer test session'), 'list_sessions returns fake session id c1:1:0:t1');
@@ -226,8 +244,47 @@ try {
   const badSession = await client.callTool({ name: 'read_screen', arguments: { session: 'c1:9:9:t9' } });
   assert(badSession.isError === true && /terminal frame is gone/.test(badSession.content[0].text), 'unknown terminal error is surfaced');
 
+  // ---- multiple MCP clients: second instance attaches as proxy ----
+  const transport2 = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry],
+    env: { ...process.env, HOME: tmpHome },
+    stderr: 'pipe',
+  });
+  const client2 = new Client({ name: 'smoke-proxy', version: '0.0.0' });
+  await client2.connect(transport2);
+  try {
+    const { tools: tools2 } = await client2.listTools();
+    assert(tools2.length === 5, 'second MCP client exposes all 5 tools via proxy');
+    const list2 = await client2.callTool({ name: 'list_sessions', arguments: {} });
+    assert(!list2.isError && list2.content[0].text.includes('c1:1:0:t1'), 'second client list_sessions works through proxy');
+    const run2 = await client2.callTool({ name: 'run_command', arguments: { session: 'c1:1:0:t1', command: 'echo via-proxy' } });
+    assert(JSON.parse(run2.content[0].text).output === 'via-proxy', 'second client run_command works through proxy');
+
+    // owner exits -> proxy promotes itself to primary and keeps serving
+    await client.close();
+    const promoted = await waitFor(async () => {
+      try {
+        const r = await client2.callTool({ name: 'list_sessions', arguments: {} });
+        return !r.isError && r.content[0].text.includes('JumpServer test session') ? r : null;
+      } catch {
+        return null;
+      }
+    }, 9000, 'proxy promotion after owner exit');
+    assert(!promoted.isError, 'proxy promotes to primary after owner exits');
+    const list3 = await client2.callTool({ name: 'list_sessions', arguments: {} });
+    const sid3 = /(c\d+:\d+:\d+:t\d+)/.exec(list3.content[0].text)[1];
+    const run3 = await client2.callTool({ name: 'run_command', arguments: { session: sid3, command: 'echo promoted' } });
+    assert(JSON.parse(run3.content[0].text).output === 'promoted', 'promoted instance drives the reconnected browser');
+  } finally {
+    try {
+      await client2.close();
+    } catch {}
+  }
+
   console.log('\nSMOKE PASS');
 } finally {
+  fakeStop = true;
   try {
     fakeWs?.close();
   } catch {}

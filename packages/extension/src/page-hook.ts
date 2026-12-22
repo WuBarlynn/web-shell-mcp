@@ -556,7 +556,9 @@
   }
 
   function fireCanvasKey(target: HTMLElement, type: string, init: KeyboardEventInit, keyCode: number, charCode: number): boolean {
-    const ev = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+    // composed: true mirrors real keyboard events so they cross shadow-DOM
+    // boundaries (many canvas terminals live inside web components).
+    const ev = new KeyboardEvent(type, { bubbles: true, cancelable: true, composed: true, ...init });
     try {
       Object.defineProperty(ev, 'keyCode', { get: () => keyCode });
       Object.defineProperty(ev, 'which', { get: () => (type === 'keypress' ? charCode : keyCode) });
@@ -565,24 +567,61 @@
     return target.dispatchEvent(ev);
   }
 
+  function codeForChar(ch: string): string {
+    if (ch >= 'a' && ch <= 'z') return 'Key' + ch.toUpperCase();
+    if (ch >= 'A' && ch <= 'Z') return 'Key' + ch;
+    if (ch >= '0' && ch <= '9') return 'Digit' + ch;
+    if (ch === ' ') return 'Space';
+    const map: Record<string, string> = {
+      '-': 'Minus', _: 'Minus', '=': 'Equal', '+': 'Equal', '[': 'BracketLeft', '{': 'BracketLeft', ']': 'BracketRight', '}': 'BracketRight',
+      '\\': 'Backslash', '|': 'Backslash', ';': 'Semicolon', ':': 'Semicolon', "'": 'Quote', '"': 'Quote', ',': 'Comma', '<': 'Comma',
+      '.': 'Period', '>': 'Period', '/': 'Slash', '?': 'Slash', '`': 'Backquote', '~': 'Backquote',
+      '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', $: 'Digit4', '%': 'Digit5', '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+    };
+    return map[ch] || '';
+  }
+
+  // Windows virtual key codes for punctuation, as real browsers report them on keydown.
+  const VK_BY_CHAR: Record<string, number> = {
+    '-': 189, _: 189, '=': 187, '+': 187, '[': 219, '{': 219, ']': 221, '}': 221, '\\': 220, '|': 220,
+    ';': 186, ':': 186, "'": 222, '"': 222, ',': 188, '<': 188, '.': 190, '>': 190, '/': 191, '?': 191,
+    '`': 192, '~': 192, '!': 49, '@': 50, '#': 51, $: 52, '%': 53, '^': 54, '&': 55, '*': 56, '(': 57, ')': 48,
+  };
+
   // Canvas terminals capture keyboard input through a hidden textarea/input
-  // (IME support) or the focused element. Find the most plausible target.
+  // (IME support) or the focused element. Find the most plausible target,
+  // descending through shadow-DOM hosts as well.
   function findCanvasKeyTarget(el: HTMLElement): HTMLElement {
     const sel = 'textarea, input[type="text"], input:not([type]), [contenteditable="true"]';
     let root: HTMLElement | null = el;
-    for (let i = 0; i < 6 && root; i++, root = root.parentElement) {
+    for (let i = 0; i < 8 && root; i++) {
       try {
         const cand = root.querySelector(sel) as HTMLElement | null;
         if (cand) return cand;
       } catch {}
-    }
-    try {
-      const all = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-      for (const c of all) {
-        const r = c.getBoundingClientRect();
-        if (r.width === 0 || r.right <= 0 || r.left < 0 || r.top < 0) return c;
+      const p: HTMLElement | null = root.parentElement;
+      if (p) root = p;
+      else {
+        const rn = root.getRootNode?.() as ShadowRoot | undefined;
+        root = rn && (rn as any).host ? (rn as any).host : null;
       }
-    } catch {}
+    }
+    const all: HTMLElement[] = [];
+    const collect = (root2: Document | ShadowRoot): void => {
+      try {
+        root2.querySelectorAll(sel).forEach((e) => all.push(e as HTMLElement));
+        const allEls = root2.querySelectorAll('*');
+        for (let i = 0; i < allEls.length; i++) {
+          const sr = (allEls[i] as any).shadowRoot as ShadowRoot | null;
+          if (sr) collect(sr);
+        }
+      } catch {}
+    };
+    collect(document);
+    for (const c of all) {
+      const r = c.getBoundingClientRect();
+      if (r.width === 0 || r.right <= 0 || r.left < 0 || r.top < 0) return c;
+    }
     const ae = document.activeElement as HTMLElement | null;
     if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) return ae;
     return el;
@@ -593,31 +632,56 @@
     try {
       target.focus({ preventScroll: true });
     } catch {}
+    try {
+      target.dispatchEvent(new FocusEvent('focus'));
+    } catch {}
+    const isField = (() => {
+      try {
+        return target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+      } catch {
+        return false;
+      }
+    })();
     for (const a of toDomActions(data)) {
       if (a.kind === 'text') {
         for (const ch of Array.from(a.data)) {
           const c = ch.codePointAt(0) || 0;
           let vk = c;
           if (ch >= 'a' && ch <= 'z') vk = c - 32;
+          else if (ch >= 'A' && ch <= 'Z') vk = c;
+          else if (ch >= '0' && ch <= '9') vk = c;
           else if (ch === ' ') vk = 32;
+          else if (VK_BY_CHAR[ch]) vk = VK_BY_CHAR[ch];
           const shift = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(ch);
-          const init: KeyboardEventInit = { key: ch, shiftKey: shift };
+          const init: KeyboardEventInit = { key: ch, code: codeForChar(ch), shiftKey: shift };
           const notCanceled = fireCanvasKey(target, 'keydown', init, vk, 0);
-          if (notCanceled) fireCanvasKey(target, 'keypress', init, c, c);
+          if (notCanceled) {
+            fireCanvasKey(target, 'keypress', init, c, c);
+            // Mirror what a real keystroke does to a focused text field:
+            // terminals that read the hidden textarea (hterm-style / IME
+            // harnesses / input-event listeners) depend on value + input event.
+            try {
+              if (isField) (target as HTMLTextAreaElement | HTMLInputElement).value += ch;
+            } catch {}
+            try {
+              target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch }));
+            } catch {}
+          }
           fireCanvasKey(target, 'keyup', init, vk, 0);
         }
       } else if (a.key === 'Enter') {
-        const init: KeyboardEventInit = { key: 'Enter' };
+        const init: KeyboardEventInit = { key: 'Enter', code: 'Enter' };
         const notCanceled = fireCanvasKey(target, 'keydown', init, 13, 0);
         if (notCanceled) fireCanvasKey(target, 'keypress', init, 13, 13);
         fireCanvasKey(target, 'keyup', init, 13, 0);
       } else {
-        const init: KeyboardEventInit = { key: a.key, ctrlKey: !!a.ctrlKey };
+        const code = a.key.length === 1 ? codeForChar(a.key) : a.key;
+        const init: KeyboardEventInit = { key: a.key, code, ctrlKey: !!a.ctrlKey };
         fireCanvasKey(target, 'keydown', init, a.keyCode, 0);
         fireCanvasKey(target, 'keyup', init, a.keyCode, 0);
       }
     }
-    return { ok: true, mode: 'keys' };
+    return { ok: true, mode: 'keys', via: target.tagName + (isField ? '' : ':nonfield') };
   }
 
   // ---------- hterm (Chromium Secure Shell / <x-screen> <x-row>) ----------

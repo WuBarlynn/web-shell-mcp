@@ -319,6 +319,81 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       s = await snap(ht.id);
       log('H4 hterm sentinel wrapper works', s && s.text.includes('h-wrapped') && s.text.includes('__WSM_def456__0'), s && s.text);
     }
+
+    // ---------- input-event driven terminal replica (text only via textarea value + input event) ----------
+    const iHost = document.createElement('div');
+    iHost.style.cssText = 'width:640px;height:144px';
+    document.getElementById('stage').appendChild(iHost);
+    const iScreen = document.createElement('x-screen');
+    iScreen.style.cssText = 'display:block;width:640px;height:144px';
+    const isr = iScreen.attachShadow({ mode: 'open' });
+    iHost.appendChild(iScreen);
+    const ita = document.createElement('textarea');
+    ita.style.cssText = 'position:absolute;left:-9999px;top:0';
+    iHost.appendChild(ita);
+    const I_ROWS = 8;
+    let ilines = [];
+    let icur = '';
+    function irender() {
+      const rows = ilines.concat(['[root@i ~]# ' + icur]);
+      while (isr.children.length < I_ROWS) isr.appendChild(document.createElement('x-row'));
+      for (let i = 0; i < I_ROWS; i++) isr.children[i].textContent = rows[i] || '';
+    }
+    irender();
+    function iexec(cmd) {
+      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
+      let real = cmd, id = null;
+      if (m) {
+        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
+        id = m[2];
+      }
+      if (real === 'hang') return;
+      let exit = 0; const o = [];
+      for (const line of real.split('\n')) {
+        if (line.startsWith('echo ')) o.push(line.slice(5));
+        else if (line === 'fail') { o.push('boom'); exit = 1; }
+        else if (line.trim()) o.push('ran: ' + line);
+      }
+      for (const l of o) ilines.push(l);
+      if (id) ilines.push('__WSM_' + id + '__' + exit);
+      ilines = ilines.slice(-(I_ROWS - 1));
+      irender();
+    }
+    // printable text arrives ONLY through the 'input' event (reads textarea.value)
+    ita.addEventListener('input', () => {
+      const v = ita.value;
+      ita.value = '';
+      if (!v) return;
+      icur += v;
+      irender();
+    });
+    ita.addEventListener('keydown', (e) => {
+      const k = e.which || e.keyCode;
+      if (e.ctrlKey && k === 67) { e.preventDefault(); icur = ''; ilines.push('^C'); irender(); return; }
+      if (k === 13) { e.preventDefault(); const cmd = icur; icur = ''; ilines.push('[root@i ~]# ' + cmd); iexec(cmd); return; }
+      if (k === 8) { e.preventDefault(); icur = icur.slice(0, -1); irender(); return; }
+    });
+    await sleep(30);
+    r = await rpc('list');
+    const hterms = (r.result.terminals || []).filter((x) => x.mode === 'hterm');
+    let iid = null;
+    for (const h of hterms) {
+      const sn = await snap(h.id);
+      if (sn && sn.text.includes('[root@i ~]#')) { iid = h.id; break; }
+    }
+    log('I1 input-event terminal discovered', !!iid, r.result.terminals);
+    if (iid) {
+      await rpc('input', { id: iid, data: 'echo input-ok\r' });
+      await sleep(50);
+      s = await snap(iid);
+      log('I2 input-event path delivers printable text', s && s.text.split('\n').some((l) => l.trim() === 'input-ok'), s && s.text);
+      const ib64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo i-wrapped')));
+      const iw = 'eval "$(printf %s \'' + ib64 + '\' | base64 -d)"; echo __WSM_cab789__$?';
+      await rpc('input', { id: iid, data: iw + '\r' });
+      await sleep(50);
+      s = await snap(iid);
+      log('I3 sentinel wrapper works via input events', s && s.text.includes('i-wrapped') && s.text.includes('__WSM_cab789__0'), s && s.text);
+    }
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
   }
