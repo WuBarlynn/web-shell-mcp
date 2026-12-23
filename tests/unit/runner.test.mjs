@@ -51,6 +51,32 @@ test('R3: decode failure is reported and nothing is executed', async () => {
   assert.ok(!shell.state.sends.some((s) => s.includes('\x03')));
 });
 
+test('R03: pre-dispatch refusals stay not_sent and keep their error code', async () => {
+  for (const code of ['INPUT_AMBIGUOUS', 'READ_ONLY', 'STALE_SESSION']) {
+    const shell = makeFakeShell();
+    const r = await run(shell, { command: 'echo hi' }, {
+      send: async () => {
+        throw new Error(code + ': refused before dispatch');
+      },
+    });
+    assert.equal(r.delivery, 'not_sent', code);
+    assert.equal(r.error_code, code, code);
+    assert.equal(r.exit_code, null, code);
+  }
+});
+
+test('R03: a send failure without a known pre-dispatch code is delivery unknown', async () => {
+  const shell = makeFakeShell();
+  const r = await run(shell, { command: 'echo hi' }, {
+    send: async () => {
+      throw new Error('socket closed while writing');
+    },
+  });
+  assert.equal(r.delivery, 'unknown');
+  assert.equal(r.error_code, 'DELIVERY_UNKNOWN');
+  assert.match(r.message, /may or may not be running/);
+});
+
 test('normal run: stdout, non-zero status and output trimming', async () => {
   const shell = makeFakeShell();
   const r = await run(shell, { command: 'echo a\necho b' });

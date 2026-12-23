@@ -120,18 +120,23 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     await sleep(5100); // let the 5s negative-cache for the DOM-mode miss expire
     r = await rpc('list');
     const tB = r.result.terminals[0];
+    const idB = tB.id;
     log('B1 instance discovered via window.term', tB.mode === 'instance' && tB.cols === 80 && tB.rows === 24, tB);
-    r = await rpc('snapshot', { id, scrollback: true });
+    // R01: switching from DOM reading to an instance changes the write channel,
+    // so the old handle must be retired instead of silently reused.
+    const staleB = await rpc('snapshot', { id, scrollback: false });
+    log('B1b old DOM handle is retired after the instance appears', idB !== id && staleB.ok === false && /STALE_SESSION/.test(staleB.error || ''), { id, idB, staleB });
+    r = await rpc('snapshot', { id: idB, scrollback: true });
     log('B2 instance snapshot readable', r.ok && r.result.mode === 'instance' && /\[root@fake ~\]#/.test(r.result.text), r);
-    const ir = await rpc('input', { id, data: 'echo inst-ok\r' });
+    const ir = await rpc('input', { id: idB, data: 'echo inst-ok\r' });
     await sleep(120); await settle(term);
-    r = await rpc('snapshot', { id, scrollback: false });
+    r = await rpc('snapshot', { id: idB, scrollback: false });
     log('B3 instance input reaches shell', ir.ok && ir.result.mode !== 'dom' && r.result.text.includes('inst-ok'), { ir, text: r.result && r.result.text });
 
     // B4: run_command wrapper (exactly the string the MCP server sends), UTF-8 output, records
-    await rpc('input', { id, data: WRAPPER + '\r' });
+    await rpc('input', { id: idB, data: WRAPPER + '\r' });
     await sleep(150); await settle(term);
-    r = await rpc('snapshot', { id, scrollback: true });
+    r = await rpc('snapshot', { id: idB, scrollback: true });
     log(
       'B4 wrapper decodes, utf8 output, BEGIN/END records',
       r.result.text.includes('中文-wrapped') &&
@@ -141,9 +146,9 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     );
 
     // B4b: undecodable payload prints an ERR record and executes nothing
-    await rpc('input', { id, data: BAD_WRAPPER + '\r' });
+    await rpc('input', { id: idB, data: BAD_WRAPPER + '\r' });
     await sleep(120); await settle(term);
-    r = await rpc('snapshot', { id, scrollback: true });
+    r = await rpc('snapshot', { id: idB, scrollback: true });
     log(
       'B4b decode failure yields ERR record, no execution',
       r.result.text.includes('WSM:' + BAD_ID + ':ERR:DECODE!') &&
@@ -153,9 +158,9 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
 
     // B5: long wrapped lines merge into one logical line
     const long = 'X'.repeat(200);
-    await rpc('input', { id, data: 'echo ' + long + '\r' });
+    await rpc('input', { id: idB, data: 'echo ' + long + '\r' });
     await sleep(150); await settle(term);
-    r = await rpc('snapshot', { id, scrollback: true });
+    r = await rpc('snapshot', { id: idB, scrollback: true });
     log('B5 wrapped rows merge to logical line', r.result.text.split('\n').some((l) => l === long), (r.result.text.match(/X+/g) || []).map((s) => s.length));
 
     // Phase C: Vue-style expando discovery on a second terminal, no global reference
@@ -207,8 +212,119 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     );
     log(
       'F2 re-mounted terminal gets a fresh, readable handle; old id is rejected',
-      !!remounted && remounted.id !== id && newSnap.ok === true && /\[root@fake ~\]#/.test(newSnap.result.text) && oldSnap.ok === false && /terminal not found/.test(oldSnap.error || ''),
+      !!remounted && remounted.id !== id && newSnap.ok === true && /\[root@fake ~\]#/.test(newSnap.result.text) && oldSnap.ok === false && /STALE_SESSION|terminal not found/.test(oldSnap.error || ''),
       { remounted, oldSnap, newSnap: newSnap.result && newSnap.result.text }
+    );
+
+    // R01: the same node is reused by a new instance. The old handle must be
+    // retired even though list() was not called between the swap and the write.
+    const swapHost = document.createElement('div');
+    swapHost.className = 'xterm';
+    swapHost.style.cssText = 'width:300px;height:80px';
+    document.body.appendChild(swapHost);
+    const swapState = { writes: [] };
+    function fakeInstance(label) {
+      const buf = {
+        type: 'normal',
+        cursorX: 0,
+        cursorY: 0,
+        length: 1,
+        getLine(i) {
+          return i === 0 ? { translateToString: () => label, isWrapped: false } : undefined;
+        },
+      };
+      return {
+        element: swapHost,
+        cols: 40,
+        rows: 5,
+        buffer: { active: buf },
+        write() {},
+        onData() {},
+        options: { disableStdin: false },
+        _core: {
+          coreService: {
+            triggerDataEvent(data) {
+              swapState.writes.push({ label, data });
+            },
+          },
+        },
+      };
+    }
+    const termA = fakeInstance('A');
+    swapHost.__instance = termA;
+    const listSwap = async () => (await rpc('list')).result.terminals.find((x) => x.cols === 40 && x.rows === 5);
+    const swap1 = await listSwap();
+    const oldSwapId = swap1 && swap1.id;
+    // A loses the element and becomes unusable; B claims the same node.
+    termA.element = null;
+    termA.buffer = undefined;
+    const termB = fakeInstance('B');
+    swapHost.__instance = termB;
+    const oldSwapSnap = await rpc('snapshot', { id: oldSwapId, scrollback: false });
+    const oldSwapInput = await rpc('input', { id: oldSwapId, data: 'should-not-reach-B' });
+    const swap2 = await listSwap();
+    const newSwapId = swap2 && swap2.id;
+    const newSwapInput = await rpc('input', { id: newSwapId, data: 'hello-B' });
+    const newSwapSnap = await rpc('snapshot', { id: newSwapId, scrollback: false });
+    log(
+      'R01 same-node instance replacement retires the old handle and never writes the new instance',
+      !!oldSwapId &&
+        !!newSwapId &&
+        oldSwapId !== newSwapId &&
+        oldSwapSnap.ok === false &&
+        oldSwapInput.ok === false &&
+        /STALE_SESSION/.test(oldSwapInput.error || '') &&
+        newSwapInput.ok === true &&
+        newSwapSnap.ok === true &&
+        newSwapSnap.result.text.includes('B') &&
+        swapState.writes.length === 1 &&
+        swapState.writes[0].label === 'B' &&
+        swapState.writes[0].data === 'hello-B',
+      { oldSwapId, newSwapId, oldSwapSnap, oldSwapInput, newSwapInput, newSwapSnap: newSwapSnap.result, writes: swapState.writes }
+    );
+
+    // R03: a channel that throws after being invoked must not fall through to a
+    // second writer, and pre-dispatch read-only errors stay not-sent.
+    const throwHost = document.createElement('div');
+    throwHost.className = 'xterm';
+    throwHost.style.cssText = 'width:300px;height:80px';
+    document.body.appendChild(throwHost);
+    const throwState = { core: 0, input: 0 };
+    const throwTerm = {
+      element: throwHost,
+      cols: 40,
+      rows: 4,
+      buffer: { active: { type: 'normal', cursorX: 0, cursorY: 0, length: 0, getLine() {} } },
+      write() {},
+      onData() {},
+      options: { disableStdin: false },
+      input() {
+        throwState.input++;
+      },
+      _core: {
+        coreService: {
+          triggerDataEvent() {
+            throwState.core++;
+            throw new Error('boom after dispatch');
+          },
+        },
+      },
+    };
+    throwHost.__instance = throwTerm;
+    const listThrow = async () => (await rpc('list')).result.terminals.find((x) => x.cols === 40 && x.rows === 4);
+    const throwId = (await listThrow()).id;
+    const throwRes = await rpc('input', { id: throwId, data: 'x' });
+    throwTerm.options.disableStdin = true;
+    const readOnlyRes = await rpc('input', { id: throwId, data: 'y' });
+    log(
+      'R03 post-dispatch throw reports DELIVERY_UNKNOWN with exactly one writer',
+      throwRes.ok === false && /DELIVERY_UNKNOWN/.test(throwRes.error || '') && throwState.core === 1 && throwState.input === 0,
+      { throwRes, throwState }
+    );
+    log(
+      'R03 read-only refusal happens before dispatch',
+      readOnlyRes.ok === false && /READ_ONLY/.test(readOnlyRes.error || '') && throwState.core === 1 && throwState.input === 0,
+      { readOnlyRes, throwState }
     );
 
     // Phase G (R5): viewport reads are bounded and follow viewportY; history is separate.

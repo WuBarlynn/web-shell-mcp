@@ -157,14 +157,6 @@ export function resolveTerminal(el: HTMLElement): XtermLike | null {
   return found;
 }
 
-// Re-resolve after a read failed: the instance may have been disposed and
-// recreated on the same element.
-export function refreshTerminal(el: HTMLElement): XtermLike | null {
-  const found = findTerminalNear(el);
-  elToTerm.set(el, found);
-  return found;
-}
-
 // Drop cached lookups for an element that left the document, so a node that is
 // re-mounted later gets a fresh, usable handle.
 export function forgetTerminal(el: Element): void {

@@ -77,6 +77,15 @@ const INTERRUPT_TIMEOUT_MS = 3000;
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 const errText = (e: unknown) => String((e as any)?.message || e);
 
+// Errors the page hook can only raise before dispatching. They must keep
+// delivery=not_sent and their original code instead of becoming "unknown".
+const PRE_SEND_CODES = new Set(['READ_ONLY', 'INPUT_AMBIGUOUS', 'INPUT_TOO_LARGE', 'STALE_SESSION']);
+
+function errorCodeOf(message: string): string | null {
+  const m = /^([A-Z][A-Z0-9_]{2,40})(?::|\b)/.exec(message.trim());
+  return m ? m[1] : null;
+}
+
 function tailOf(snapshot: RunnerSnapshot | null): string {
   if (!snapshot) return '(screen not readable)';
   const lines = String(snapshot.text ?? '').split('\n');
@@ -154,11 +163,16 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   try {
     await deps.send(line + '\r', SEND_TIMEOUT_MS);
   } catch (e) {
+    const message = errText(e);
+    const code = errorCodeOf(message);
+    if (code && PRE_SEND_CODES.has(code)) {
+      return { ...result, delivery: 'not_sent', error_code: code, message };
+    }
     return {
       ...result,
       delivery: 'unknown',
       error_code: 'DELIVERY_UNKNOWN',
-      message: `The input could not be confirmed as delivered: ${errText(e)}. The command may or may not be running; verify the screen before retrying.`,
+      message: `The input could not be confirmed as delivered: ${message}. The command may or may not be running; verify the screen before retrying.`,
     };
   }
   const delivery: Delivery = 'dispatched';

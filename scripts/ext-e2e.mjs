@@ -307,6 +307,9 @@ const server = http.createServer((req, res) => {
   } else if (url === '/grid2') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(gridHtml);
+  } else if (url === '/stale') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(canvasHtml);
   } else if (files[url]) {
     res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'application/javascript' });
     res.end(fs.readFileSync(files[url]));
@@ -627,6 +630,30 @@ try {
     if (r.isError) return 'gone';
     return findSessionByUrl(r.content[0].text, '/grid2', 'dom-grid') ? null : 'gone';
   }, 8000, 'cleared binding stops listing the terminal');
+
+  // ---------- R01: navigation retires the previous document handle ----------
+  const staleTarget = await cdpSend('Target.createTarget', { url: pageUrl + 'stale' });
+  const staleSid = await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError) return null;
+    return findSessionByUrl(r.content[0].text, '/stale', 'canvas');
+  }, 15000, 'pre-reload session discovered');
+  assert(/^s_[A-Za-z0-9_-]+$/.test(staleSid), 'pre-reload session handle issued', staleSid);
+  const staleAtt = await cdpSend('Target.attachToTarget', { targetId: staleTarget.targetId, flatten: true });
+  await cdpSend('Page.reload', {}, staleAtt.sessionId);
+  const staleRead = await client.callTool({ name: 'read_screen', arguments: { session: staleSid } });
+  assert(
+    staleRead.isError === true && /STALE_SESSION|terminal frame is gone|not registered its document/.test(staleRead.content[0].text),
+    'R01 old handle is rejected after navigation',
+    staleRead.content[0].text
+  );
+  const newSid = await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError || !r.content[0].text.includes('/stale')) return null;
+    const sid = findSessionByUrl(r.content[0].text, '/stale', 'canvas');
+    return sid && sid !== staleSid ? sid : null;
+  }, 15000, 'post-reload session discovered');
+  assert(/^s_[A-Za-z0-9_-]+$/.test(newSid) && newSid !== staleSid, 'R01 reload issues a new handle', { staleSid, newSid });
 
   // ---------- extension popup (toolbar action) ----------
   const att2 = await cdpSend('Target.attachToTarget', { targetId: xtermTarget.targetId, flatten: true });

@@ -9,6 +9,10 @@ interface FrameConn {
   frameId: number;
   /** Random id minted by this document's content script instance. */
   docId: string;
+  /** Chrome's own document id for the sender, stored separately. */
+  senderDocumentId: string;
+  /** False until a hello carrying the document id has been received. */
+  ready: boolean;
   url: string;
   title: string;
   terminals: number;
@@ -297,7 +301,7 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
           // Do not expose a frame before the content script announced its
           // document id; otherwise a session handle could be issued for an
           // identity we cannot invalidate on navigation.
-          if (!fc.docId) return [];
+          if (!fc.ready || !fc.docId) return [];
           try {
             const bp = bindingParamsFor(fc);
             const r = await frameRpc(fc, 'list', bp ? { binding: bp } : {}, 2500);
@@ -327,9 +331,12 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
       const km = /^(\d+):(\d+):([A-Za-z0-9_-]{0,64}):(t\d+)$/.exec(key);
       if (!km) throw new Error('bad terminal key');
       const fc = frames.get(`${km[1]}:${km[2]}`);
-      if (!fc) throw new Error('terminal frame is gone (tab closed, navigated, or iframe removed) — call list_sessions again');
-      if (km[3] && fc.docId && km[3] !== fc.docId) {
-        throw new Error('the document was reloaded or replaced — call list_sessions again');
+      if (!fc) throw new Error('STALE_SESSION: terminal frame is gone (tab closed, navigated, or iframe removed) — call list_sessions again');
+      if (!fc.ready || !fc.docId) {
+        throw new Error('STALE_SESSION: the frame has not registered its document yet — call list_sessions again');
+      }
+      if (km[3] !== fc.docId) {
+        throw new Error('STALE_SESSION: the document was reloaded or replaced — call list_sessions again');
       }
       const { key: _key, ...rest } = m.params;
       const bp = bindingParamsFor(fc);
@@ -428,19 +435,40 @@ chrome.runtime.onConnect.addListener((port) => {
     tabId,
     frameId,
     docId: '',
+    senderDocumentId: String((port.sender as any)?.documentId || ''),
+    ready: false,
     url: port.sender?.url || '',
     title: '',
     terminals: 0,
     pending: new Map(),
   };
+  // A new Port replaces the frame entry immediately. Requests that still carry
+  // the previous document id must fail until this Port announces its own.
+  const previous = frames.get(key);
+  if (previous && previous !== fc) {
+    for (const p of previous.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('STALE_SESSION: the frame reconnected before this request completed; call list_sessions again'));
+    }
+    previous.pending.clear();
+  }
   frames.set(key, fc);
   connect();
   port.onMessage.addListener((m: any) => {
     if (!m) return;
     if (m.type === 'hello') {
+      const nextDocId = String(m.documentId || '');
+      if (fc.docId && nextDocId && fc.docId !== nextDocId) {
+        for (const p of fc.pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error('STALE_SESSION: the document changed; call list_sessions again'));
+        }
+        fc.pending.clear();
+      }
       fc.url = String(m.url || fc.url);
       fc.title = String(m.title || '');
-      fc.docId = String(m.documentId || fc.docId || '');
+      fc.docId = nextDocId;
+      fc.ready = !!nextDocId;
       fc.terminals = Number(m.terminals) || 0;
     } else if (m.type === 'res') {
       const p = fc.pending.get(m.id);
@@ -457,7 +485,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (frames.get(key) === fc) frames.delete(key);
     for (const p of fc.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error('frame disconnected'));
+      p.reject(new Error('STALE_SESSION: the frame disconnected before this request completed; call list_sessions again'));
     }
     fc.pending.clear();
   });
@@ -479,6 +507,9 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
     const frameList = Array.from(frames.values());
     Promise.all(
       frameList.map(async (fc) => {
+        if (!fc.ready || !fc.docId) {
+          return { tabId: fc.tabId, frameId: fc.frameId, url: fc.url, title: fc.title, terminals: [] };
+        }
         try {
           const bp = bindingParamsFor(fc);
           const r = await frameRpc(fc, 'list', bp ? { binding: bp } : {}, 1500);

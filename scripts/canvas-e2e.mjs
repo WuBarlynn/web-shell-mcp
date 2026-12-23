@@ -563,6 +563,100 @@ function parseWrapper(cmd) {
       log('X4b ambiguous input targets are refused', aIn.ok === false && /INPUT_AMBIGUOUS/.test(aIn.error || ''), aIn);
       log('X4c no keystrokes reached either field', aTa1.value === '' && aTa2.value === '', { a: aTa1.value, b: aTa2.value });
     }
+
+    // ---------- R02: input search must stay inside the terminal panel ----------
+    function boundaryScreen(label) {
+      const screen = document.createElement('x-screen');
+      screen.style.cssText = 'display:block;width:320px;height:72px';
+      const sr = screen.attachShadow({ mode: 'open' });
+      for (const text of [label, 'second row']) {
+        const row = document.createElement('x-row');
+        row.textContent = text;
+        sr.appendChild(row);
+      }
+      return screen;
+    }
+    async function htermIdByText(text) {
+      const rr = await rpc('list');
+      for (const h of (rr.result.terminals || []).filter((x) => x.mode === 'hterm')) {
+        const sn = await snap(h.id);
+        if (sn && sn.text.includes(text)) return h.id;
+      }
+      return null;
+    }
+    function watchField(field) {
+      const hits = { focus: 0, keydown: 0, input: 0 };
+      field.addEventListener('focus', () => hits.focus++);
+      field.addEventListener('keydown', () => hits.keydown++);
+      field.addEventListener('input', () => hits.input++);
+      return hits;
+    }
+
+    // A. terminal panel has no input; body has a unique ordinary text field.
+    const outHost = document.createElement('div');
+    outHost.style.cssText = 'width:340px;height:80px';
+    document.body.appendChild(outHost);
+    outHost.appendChild(boundaryScreen('OUTSIDE-SCREEN'));
+    const outsideField = document.createElement('input');
+    outsideField.id = 'outside-field';
+    document.body.appendChild(outsideField);
+    const outsideHits = watchField(outsideField);
+    // Remove the field after the test so later fixtures cannot see it.
+    outsideField.value = '';
+    await sleep(30);
+    const outsideId = await htermIdByText('OUTSIDE-SCREEN');
+    const outsideIn = outsideId ? await rpc('input', { id: outsideId, data: 'demo' }) : { ok: false, error: 'missing' };
+    log('R02 panel without input refuses instead of using a body field', outsideIn.ok === false && /INPUT_AMBIGUOUS/.test(outsideIn.error || ''), outsideIn);
+    log(
+      'R02 outside field receives no focus/keys/input/value',
+      outsideField.value === '' && outsideHits.focus === 0 && outsideHits.keydown === 0 && outsideHits.input === 0,
+      { value: outsideField.value, hits: outsideHits }
+    );
+    outsideField.remove();
+
+    // B. split panes: the second screen has no input, the first one does.
+    const splitHost = document.createElement('div');
+    splitHost.style.cssText = 'display:flex;gap:10px';
+    const paneA = document.createElement('div');
+    const paneB = document.createElement('div');
+    splitHost.append(paneA, paneB);
+    document.body.appendChild(splitHost);
+    const paneInput = document.createElement('textarea');
+    paneInput.style.cssText = 'position:absolute;left:-9999px;top:0';
+    paneA.append(boundaryScreen('SPLIT-A'), paneInput);
+    paneB.append(boundaryScreen('SPLIT-B'));
+    const paneHits = watchField(paneInput);
+    paneInput.value = '';
+    await sleep(30);
+    const splitBId = await htermIdByText('SPLIT-B');
+    const splitIn = splitBId ? await rpc('input', { id: splitBId, data: 'wrong-pane' }) : { ok: false, error: 'missing' };
+    log('R02 sibling pane input is not borrowed', splitIn.ok === false && /INPUT_AMBIGUOUS/.test(splitIn.error || ''), splitIn);
+    log(
+      'R02 sibling input receives no focus/keys/input/value',
+      paneInput.value === '' && paneHits.focus === 0 && paneHits.keydown === 0 && paneHits.input === 0,
+      { value: paneInput.value, hits: paneHits }
+    );
+    splitHost.remove();
+
+    // C. panel contains only a visible search box: it is not an IME sink.
+    const searchHost = document.createElement('div');
+    searchHost.style.cssText = 'width:340px;height:80px';
+    const searchScreen = boundaryScreen('SEARCH-SCREEN');
+    const searchField = document.createElement('input');
+    searchField.placeholder = '搜索';
+    searchHost.append(searchScreen, searchField);
+    document.body.appendChild(searchHost);
+    const searchHits = watchField(searchField);
+    searchField.value = '';
+    await sleep(30);
+    const searchId = await htermIdByText('SEARCH-SCREEN');
+    const searchIn = searchId ? await rpc('input', { id: searchId, data: 'not-a-search' }) : { ok: false, error: 'missing' };
+    log('R02 visible search box is not used as a terminal sink', searchIn.ok === false && /INPUT_AMBIGUOUS/.test(searchIn.error || ''), searchIn);
+    log(
+      'R02 search box receives no focus/keys/input/value',
+      searchField.value === '' && searchHits.focus === 0 && searchHits.keydown === 0 && searchHits.input === 0,
+      { value: searchField.value, hits: searchHits }
+    );
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
   }

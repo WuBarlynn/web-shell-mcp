@@ -34,6 +34,30 @@ function keyTargetScore(c: HTMLElement): number {
 }
 
 const KEY_INPUT_SELECTOR = 'textarea, input[type="text"], input:not([type]), [contenteditable="true"]';
+const TERMINAL_ROOT_SELECTOR = '.xterm, canvas, x-screen';
+
+function isOffscreen(c: HTMLElement): boolean {
+  try {
+    const r = c.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.right <= 0 || r.bottom <= 0 || r.left < 0 || r.top < 0) return true;
+    const style = getComputedStyle(c);
+    return style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0';
+  } catch {
+    return false;
+  }
+}
+
+// A candidate must look like a terminal IME sink, not like the page's search
+// box or login field. Hidden/offscreen textareas are the conventional sink;
+// visible fields only qualify with an explicit terminal-related class/id/name.
+function isTerminalLikeCandidate(c: HTMLElement): boolean {
+  const cls = typeof c.className === 'string' ? c.className.toLowerCase() : '';
+  const id = (c.id || '').toLowerCase();
+  const name = (c.getAttribute('name') || '').toLowerCase();
+  if (/cursorinput|cursor-input|hidden-?input|ime-?input|fake-?input/.test(cls)) return true;
+  if (id.includes('cursor') || name.includes('cursor')) return true;
+  return c.tagName === 'TEXTAREA' && isOffscreen(c);
+}
 
 function usableKeyCandidate(c: HTMLElement): boolean {
   const type = (c.getAttribute('type') || '').toLowerCase();
@@ -41,7 +65,7 @@ function usableKeyCandidate(c: HTMLElement): boolean {
   if ((c as any).disabled) return false;
   if ((c as any).readOnly) return false;
   if (c.getAttribute('aria-hidden') === 'true') return false;
-  return true;
+  return isTerminalLikeCandidate(c);
 }
 
 function pickKeyTarget(cands: HTMLElement[]): { target: HTMLElement | null; ambiguous: boolean } {
@@ -55,22 +79,44 @@ function pickKeyTarget(cands: HTMLElement[]): { target: HTMLElement | null; ambi
   return { target: null, ambiguous: true };
 }
 
-function parentOrHost(el: HTMLElement): HTMLElement | null {
-  const p = el.parentElement;
-  if (p) return p;
-  const rn = el.getRootNode?.() as ShadowRoot | undefined;
-  return rn && (rn as any).host ? (rn as any).host : null;
+function hasForeignTerminal(root: HTMLElement, self: HTMLElement): boolean {
+  try {
+    const nodes = root.querySelectorAll(TERMINAL_ROOT_SELECTOR);
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i] as HTMLElement;
+      if (node === self || self.contains(node) || node.contains(self)) continue;
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
-// Only fields inside the terminal's own panel are considered. Falling back to
-// document-wide hidden fields (the old behaviour) could bind a login or search
-// box next to the terminal, so ambiguity is refused instead.
+// Only fields inside the terminal's own panel are considered. The search stops
+// before the page body, another terminal root or a split-pane container, so a
+// unique unrelated input elsewhere on the page can never be selected.
+function findPanelRoot(el: HTMLElement): HTMLElement | null {
+  let box = el.parentElement;
+  let chosen: HTMLElement | null = null;
+  for (let i = 0; i < 4 && box; i++) {
+    if (box === document.body || box === document.documentElement) break;
+    if (hasForeignTerminal(box, el)) break;
+    chosen = box;
+    let hasCandidates = false;
+    try {
+      hasCandidates = box.querySelectorAll(KEY_INPUT_SELECTOR).length > 0;
+    } catch {}
+    if (hasCandidates) break;
+    box = box.parentElement;
+  }
+  return chosen;
+}
+
 function findCanvasKeyTarget(el: HTMLElement): HTMLElement {
-  let root: HTMLElement | null = el;
-  for (let i = 0; i < 8 && root; i++) {
+  const panel = findPanelRoot(el);
+  if (panel) {
     let cands: HTMLElement[] = [];
     try {
-      cands = Array.from(root.querySelectorAll(KEY_INPUT_SELECTOR)) as HTMLElement[];
+      cands = Array.from(panel.querySelectorAll(KEY_INPUT_SELECTOR)) as HTMLElement[];
     } catch {}
     if (cands.length) {
       const picked = pickKeyTarget(cands);
@@ -81,11 +127,13 @@ function findCanvasKeyTarget(el: HTMLElement): HTMLElement {
         );
       }
     }
-    root = parentOrHost(root);
   }
-  // hterm-style screens often receive key events themselves.
-  if (el.tagName === 'X-SCREEN') return el;
-  throw new Error('INPUT_AMBIGUOUS: no input field could be bound to this terminal; refusing to send keystrokes to the page.');
+  // A screen is only its own keyboard target when the page made it focusable;
+  // otherwise guessing would send keys to an unfocused element.
+  if (el.tagName === 'X-SCREEN' && (el.hasAttribute('tabindex') || el.isContentEditable || document.activeElement === el)) {
+    return el;
+  }
+  throw new Error('INPUT_AMBIGUOUS: no input field could be bound inside this terminal panel; refusing to send keystrokes to the page.');
 }
 
 export function syntheticKeyInput(el: HTMLElement, data: string) {

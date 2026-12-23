@@ -5,9 +5,9 @@ import { domGridRows, domGridSnapshot } from './adapters/dom-grid';
 import { htermRows, htermScreens, htermSnapshot } from './adapters/hterm';
 import { cancelPick, startPick } from './binding/picker';
 import { canvasModels, canvasSnapshot, canvasTerminalModels, canvasTextGrid, installCanvasHooks } from './canvas/model';
-import { elementFor, idFor, pruneDetached } from './discovery/registry';
+import { idFor, invalidate, isRetired, pruneDetached, registrationFor, type TerminalIdentity } from './discovery/registry';
 import { scanPage } from './discovery/roots';
-import { domRows, refreshTerminal, resolveTerminal, type TermBuffer, type XtermLike } from './discovery/xterm';
+import { domRows, resolveTerminal, type TermBuffer, type XtermLike } from './discovery/xterm';
 import { keyEv, MAX_INPUT_CHARS, toDomActions } from './input/keys';
 import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
 
@@ -40,6 +40,50 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     return queryUnique(bindingSelector(params, 'read'));
   }
 
+  function stale(message: string): never {
+    throw new Error('STALE_SESSION: ' + message);
+  }
+
+  function identityEqual(a: TerminalIdentity, b: TerminalIdentity): boolean {
+    return a.mode === b.mode && a.instance === b.instance && (a.binding ?? null) === (b.binding ?? null);
+  }
+
+  // Recompute the identity the element currently exposes. A mismatch with the
+  // registered identity means the caller's handle points at a different target.
+  function currentIdentity(reg: { el: HTMLElement; identity: TerminalIdentity }, params: any): TerminalIdentity | null {
+    const el = reg.el;
+    const mode = reg.identity.mode;
+    if (mode === 'dom-grid') {
+      const selector = bindingSelector(params, 'read');
+      return selector ? { mode, instance: null, binding: selector } : null;
+    }
+    if (mode === 'canvas') return canvasModels.has(el as HTMLCanvasElement) ? { mode, instance: null } : null;
+    if (mode === 'hterm') return el.tagName === 'X-SCREEN' ? { mode, instance: null } : null;
+    const term = resolveTerminal(el);
+    return term ? { mode: 'instance', instance: term } : { mode: 'dom', instance: null };
+  }
+
+  // Resolve a handle and verify it still belongs to the registered target.
+  // Never falls back to a newly discovered instance: an old handle must fail
+  // instead of silently reading from or writing to a replacement.
+  function requireHandle(id: string, params: any): { el: HTMLElement; identity: TerminalIdentity; term: XtermLike | null } {
+    const reg = registrationFor(id);
+    if (!reg) {
+      if (isRetired(id)) stale('this terminal handle was replaced; call list_sessions again.');
+      throw new Error('terminal not found (page changed or tab navigated?)');
+    }
+    if (!reg.el.isConnected) {
+      invalidate(id);
+      stale('the terminal left the document; call list_sessions again.');
+    }
+    const identity = currentIdentity(reg, params);
+    if (!identity || !identityEqual(identity, reg.identity)) {
+      invalidate(id);
+      stale('the terminal instance, render mode or manual binding changed; call list_sessions again.');
+    }
+    return { el: reg.el, identity, term: identity.mode === 'instance' ? (identity.instance as XtermLike) : null };
+  }
+
   function list(params: any) {
     const terms: any[] = [];
     const roots = scanPage();
@@ -48,8 +92,9 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     const boundRoot = boundRootFor(params);
     const genericEls: HTMLElement[] = [...roots.xterms, ...roots.screens, ...canvasList.map((m) => m.canvas)];
     for (const el of roots.xterms) {
-      const id = idFor(el);
       const term = resolveTerminal(el);
+      const identity: TerminalIdentity = term ? { mode: 'instance', instance: term } : { mode: 'dom', instance: null };
+      const id = idFor(el, identity);
       const rect = el.getBoundingClientRect();
       const info: any = {
         id,
@@ -79,7 +124,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     }
     for (const m of canvasList) {
       const el = m.canvas;
-      const id = idFor(el);
+      const id = idFor(el, { mode: 'canvas', instance: null });
       const rect = el.getBoundingClientRect();
       const g = canvasTextGrid(m);
       terms.push({
@@ -95,7 +140,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       });
     }
     for (const screen of screenList) {
-      const id = idFor(screen);
+      const id = idFor(screen, { mode: 'hterm', instance: null });
       const rect = screen.getBoundingClientRect();
       const rows = htermRows(screen);
       const cols = rows.reduce((a, r) => Math.max(a, r.length), 0);
@@ -112,7 +157,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       });
     }
     if (boundRoot && !genericEls.some((el) => el === boundRoot || boundRoot.contains(el) || el.contains(boundRoot))) {
-      const id = idFor(boundRoot);
+      const id = idFor(boundRoot, { mode: 'dom-grid', instance: null, binding: bindingSelector(params, 'read') });
       const rect = boundRoot.getBoundingClientRect();
       const rows = domGridRows(boundRoot);
       terms.push({
@@ -254,40 +299,89 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
   }
 
   function snapshot(params: any) {
-    const el = elementFor(String(params.id));
-    if (!el || !el.isConnected) throw new Error('terminal not found (page changed or tab navigated?)');
-    const boundRoot = boundRootFor(params);
-    if (boundRoot && el === boundRoot) return domGridSnapshot(el);
-    const cm = canvasModels.get(el as HTMLCanvasElement);
-    if (cm) return canvasSnapshot(cm);
-    if (el.tagName === 'X-SCREEN') return htermSnapshot(el);
+    const { el, identity, term } = requireHandle(String(params.id), params);
+    if (identity.mode === 'dom-grid') return domGridSnapshot(el);
+    if (identity.mode === 'canvas') {
+      const cm = canvasModels.get(el as HTMLCanvasElement);
+      if (!cm) stale('the canvas model is no longer available; call list_sessions again.');
+      return canvasSnapshot(cm);
+    }
+    if (identity.mode === 'hterm') return htermSnapshot(el);
     // `view` (newer callers) wins over the legacy `scrollback` boolean; tail
     // reads the end of the buffer even when the user scrolled up.
     const view: 'viewport' | 'tail' | 'history' | undefined =
       params.view === 'tail' ? 'tail' : params.view === 'history' ? 'history' : params.view === 'viewport' ? 'viewport' : undefined;
     const includeScrollback = view ? view === 'history' : params.scrollback !== false;
     const tail = view === 'tail';
-    const term = resolveTerminal(el);
+    return snapshotOnce(el, term, includeScrollback, tail);
+  }
+
+  function domFallbackInput(el: HTMLElement, data: string) {
+    // DOM fallback, following xterm's own event handling: printable text goes
+    // through an 'input' event with inputType=insertText; control/escape keys
+    // are synthesized as keydown events carrying keyCode for evaluateKeyboardEvent.
+    const ta = el.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
+    if (!ta) throw new Error('INPUT_AMBIGUOUS: no way to send input to this terminal');
+    ta.focus();
     try {
-      return snapshotOnce(el, term, includeScrollback, tail);
-    } catch (e) {
-      // Instance may have been disposed and recreated; retry once with a fresh lookup.
-      const again = refreshTerminal(el);
-      if (again === term) throw e;
-      return snapshotOnce(el, again, includeScrollback, tail);
+      for (const a of toDomActions(data)) {
+        if (a.kind === 'text') {
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: a.data }));
+        } else {
+          const init: KeyboardEventInit = { key: a.key, ctrlKey: !!a.ctrlKey };
+          ta.dispatchEvent(keyEv('keydown', init, a.keyCode));
+          ta.dispatchEvent(keyEv('keyup', init, a.keyCode));
+        }
+      }
+    } catch (e: any) {
+      throw new Error('DELIVERY_UNKNOWN: the DOM input path failed after dispatch started; verify the screen. ' + String(e?.message || e));
     }
+    return { ok: true, mode: 'dom' };
+  }
+
+  // One writer is selected before dispatch. Once a channel has been invoked, an
+  // exception is reported as DELIVERY_UNKNOWN and never retried on another
+  // channel: that would send the same input twice.
+  function instanceInput(el: HTMLElement, term: XtermLike, data: string) {
+    let readOnly = false;
+    try {
+      readOnly = !!(term as any).options?.disableStdin;
+    } catch {}
+    if (readOnly) throw new Error('READ_ONLY: this terminal is read-only (xterm disableStdin=true)');
+    const cs = term._core?.coreService;
+    if (cs && typeof cs.triggerDataEvent === 'function') {
+      try {
+        cs.triggerDataEvent(data, true);
+        return { ok: true, mode: 'core' };
+      } catch (e: any) {
+        throw new Error(
+          'DELIVERY_UNKNOWN: the terminal input channel threw after being invoked; the data may have been delivered. ' +
+            String(e?.message || e)
+        );
+      }
+    }
+    if (typeof term.input === 'function') {
+      try {
+        term.input(data, true);
+        return { ok: true, mode: 'input' };
+      } catch (e: any) {
+        throw new Error(
+          'DELIVERY_UNKNOWN: the terminal input channel threw after being invoked; the data may have been delivered. ' +
+            String(e?.message || e)
+        );
+      }
+    }
+    return domFallbackInput(el, data);
   }
 
   function input(params: any) {
-    const el = elementFor(String(params.id));
-    if (!el || !el.isConnected) throw new Error('terminal not found (page changed or tab navigated?)');
+    const { el, identity, term } = requireHandle(String(params.id), params);
     const data = String(params.data ?? '');
     if (!data) return { ok: true, mode: 'noop' };
     if (data.length > MAX_INPUT_CHARS) {
       throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
     }
-    const boundRoot = boundRootFor(params);
-    if (boundRoot && el === boundRoot) {
+    if (identity.mode === 'dom-grid') {
       const target = queryUnique(bindingSelector(params, 'input'));
       if (!target) {
         throw new Error(
@@ -296,45 +390,9 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       }
       return syntheticKeyInputTo(target, data);
     }
-    if (canvasModels.has(el as HTMLCanvasElement) && !resolveTerminal(el)) return syntheticKeyInput(el, data);
-    if (el.tagName === 'X-SCREEN') return syntheticKeyInput(el, data);
-    const term = resolveTerminal(el);
-    if (term) {
-      let readOnly = false;
-      try {
-        readOnly = !!(term as any).options?.disableStdin;
-      } catch {}
-      if (readOnly) throw new Error('this terminal is read-only (xterm disableStdin=true)');
-      try {
-        const cs = term._core?.coreService;
-        if (cs && typeof cs.triggerDataEvent === 'function') {
-          cs.triggerDataEvent(data, true);
-          return { ok: true, mode: 'core' };
-        }
-      } catch {}
-      try {
-        if (typeof term.input === 'function') {
-          term.input(data, true);
-          return { ok: true, mode: 'input' };
-        }
-      } catch {}
-    }
-    // DOM fallback, following xterm's own event handling: printable text goes
-    // through an 'input' event with inputType=insertText; control/escape keys
-    // are synthesized as keydown events carrying keyCode for evaluateKeyboardEvent.
-    const ta = el.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
-    if (!ta) throw new Error('no way to send input to this terminal');
-    ta.focus();
-    for (const a of toDomActions(data)) {
-      if (a.kind === 'text') {
-        ta.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: a.data }));
-      } else {
-        const init: KeyboardEventInit = { key: a.key, ctrlKey: !!a.ctrlKey };
-        ta.dispatchEvent(keyEv('keydown', init, a.keyCode));
-        ta.dispatchEvent(keyEv('keyup', init, a.keyCode));
-      }
-    }
-    return { ok: true, mode: 'dom' };
+    if (identity.mode === 'canvas' || identity.mode === 'hterm') return syntheticKeyInput(el, data);
+    if (identity.mode === 'dom' || !term) return domFallbackInput(el, data);
+    return instanceInput(el, term, data);
   }
 
   function handle(method: string, params: any): any {
