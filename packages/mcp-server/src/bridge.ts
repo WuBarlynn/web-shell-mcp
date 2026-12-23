@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { runShellCommand, type RunOptions, type RunResult, type RunnerSnapshot } from './command/runner.js';
 import { newRunId } from './command/marker.js';
+import { redactTitle, redactUrl } from './redact.js';
 import {
   SessionRegistry,
   StaleSessionError,
@@ -456,8 +457,8 @@ export class Bridge {
               target,
               info: {
                 session: this.registry.issue(target),
-                title: String(s.title || ''),
-                url: String(s.url || ''),
+                title: redactTitle(String(s.title || '')),
+                url: redactUrl(String(s.url || '')),
                 cols: Number(s.cols) || 0,
                 rows: Number(s.rows) || 0,
                 mode: String(s.mode || ''),

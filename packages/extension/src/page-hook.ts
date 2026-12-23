@@ -605,6 +605,7 @@
     const cls = typeof c.className === 'string' ? c.className.toLowerCase() : '';
     const id = (c.id || '').toLowerCase();
     const name = (c.getAttribute('name') || '').toLowerCase();
+    const type = (c.getAttribute('type') || '').toLowerCase();
     if (/cursorinput|cursor-input|hidden-?input|ime-?input|fake-?input/.test(cls)) s += 200;
     if (id.includes('cursor') || name.includes('cursor')) s += 100;
     if (c.tagName === 'TEXTAREA') s += 50;
@@ -612,7 +613,10 @@
     if (c.isContentEditable) s -= 50;
     // Visible, labelled fields are almost never the terminal key sink.
     if (c.hasAttribute('placeholder') && !/cursor/i.test(c.getAttribute('placeholder') || '')) s -= 40;
-    if (c.getAttribute('type') && (c.getAttribute('type') || '').toLowerCase() !== 'text') s -= 100;
+    if (type && type !== 'text') s -= 500;
+    if ((c as any).disabled) s -= 500;
+    if ((c as any).readOnly) s -= 500;
+    if (c.getAttribute('aria-hidden') === 'true') s -= 200;
     try {
       const r = c.getBoundingClientRect();
       if (r.width === 0 || r.height === 0 || r.right <= 0 || r.left < 0 || r.top < 0 || r.bottom <= 0) s += 20;
@@ -620,61 +624,66 @@
     return s;
   }
 
-  function bestKeyTarget(cands: HTMLElement[]): HTMLElement | null {
-    let best: HTMLElement | null = null;
-    let bestScore = -Infinity;
-    for (const c of cands) {
-      const sc = keyTargetScore(c);
-      if (sc > bestScore) {
-        bestScore = sc;
-        best = c;
-      }
-    }
-    return best;
+  const KEY_INPUT_SELECTOR = 'textarea, input[type="text"], input:not([type]), [contenteditable="true"]';
+  const MAX_INPUT_CHARS = 128 * 1024;
+
+  function usableKeyCandidate(c: HTMLElement): boolean {
+    const type = (c.getAttribute('type') || '').toLowerCase();
+    if (c.tagName === 'INPUT' && type && type !== 'text') return false;
+    if ((c as any).disabled) return false;
+    if ((c as any).readOnly) return false;
+    if (c.getAttribute('aria-hidden') === 'true') return false;
+    return true;
   }
 
+  function pickKeyTarget(cands: HTMLElement[]): { target: HTMLElement | null; ambiguous: boolean } {
+    const usable = cands.filter(usableKeyCandidate);
+    if (!usable.length) return { target: null, ambiguous: false };
+    if (usable.length === 1) return { target: usable[0], ambiguous: false };
+    const scored = usable.map((c) => ({ c, s: keyTargetScore(c) })).sort((a, b) => b.s - a.s);
+    // A clear winner (e.g. the cursorInput textarea vs a whiteboard field) is
+    // acceptable; two identical-looking fields are not.
+    if (scored[0].s - scored[1].s >= 40 && scored[0].s > 0) return { target: scored[0].c, ambiguous: false };
+    return { target: null, ambiguous: true };
+  }
+
+  function parentOrHost(el: HTMLElement): HTMLElement | null {
+    const p = el.parentElement;
+    if (p) return p;
+    const rn = el.getRootNode?.() as ShadowRoot | undefined;
+    return rn && (rn as any).host ? (rn as any).host : null;
+  }
+
+  // Only fields inside the terminal's own panel are considered. Falling back to
+  // document-wide hidden fields (the old behaviour) could bind a login or search
+  // box next to the terminal, so ambiguity is refused instead.
   function findCanvasKeyTarget(el: HTMLElement): HTMLElement {
-    const sel = 'textarea, input[type="text"], input:not([type]), [contenteditable="true"]';
     let root: HTMLElement | null = el;
     for (let i = 0; i < 8 && root; i++) {
+      let cands: HTMLElement[] = [];
       try {
-        const cands = Array.from(root.querySelectorAll(sel)) as HTMLElement[];
-        if (cands.length) return bestKeyTarget(cands) || cands[0];
+        cands = Array.from(root.querySelectorAll(KEY_INPUT_SELECTOR)) as HTMLElement[];
       } catch {}
-      const p: HTMLElement | null = root.parentElement;
-      if (p) root = p;
-      else {
-        const rn = root.getRootNode?.() as ShadowRoot | undefined;
-        root = rn && (rn as any).host ? (rn as any).host : null;
-      }
-    }
-    const all: HTMLElement[] = [];
-    const collect = (root2: Document | ShadowRoot): void => {
-      try {
-        root2.querySelectorAll(sel).forEach((e) => all.push(e as HTMLElement));
-        const allEls = root2.querySelectorAll('*');
-        for (let i = 0; i < allEls.length; i++) {
-          const sr = (allEls[i] as any).shadowRoot as ShadowRoot | null;
-          if (sr) collect(sr);
+      if (cands.length) {
+        const picked = pickKeyTarget(cands);
+        if (picked.target) return picked.target;
+        if (picked.ambiguous) {
+          throw new Error(
+            'INPUT_AMBIGUOUS: this terminal panel exposes several possible input fields; refusing to guess. Use the terminal manually, or reload the page so a single input can be identified.'
+          );
         }
-      } catch {}
-    };
-    collect(document);
-    const hidden = all.filter((c) => {
-      try {
-        const r = c.getBoundingClientRect();
-        return r.width === 0 || r.right <= 0 || r.left < 0 || r.top < 0;
-      } catch {
-        return false;
       }
-    });
-    if (hidden.length) return bestKeyTarget(hidden) || hidden[0];
-    const ae = document.activeElement as HTMLElement | null;
-    if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) return ae;
-    return el;
+      root = parentOrHost(root);
+    }
+    // hterm-style screens often receive key events themselves.
+    if (el.tagName === 'X-SCREEN') return el;
+    throw new Error('INPUT_AMBIGUOUS: no input field could be bound to this terminal; refusing to send keystrokes to the page.');
   }
 
   function syntheticKeyInput(el: HTMLElement, data: string) {
+    if (data.length > MAX_INPUT_CHARS) {
+      throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+    }
     const target = findCanvasKeyTarget(el);
     try {
       target.focus({ preventScroll: true });
@@ -1102,6 +1111,9 @@
     if (!el || !el.isConnected) throw new Error('terminal not found (page changed or tab navigated?)');
     const data = String(params.data ?? '');
     if (!data) return { ok: true, mode: 'noop' };
+    if (data.length > MAX_INPUT_CHARS) {
+      throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+    }
     if (canvasModels.has(el as HTMLCanvasElement) && !resolveTerminal(el)) return syntheticKeyInput(el, data);
     if (el.tagName === 'X-SCREEN') return syntheticKeyInput(el, data);
     const term = resolveTerminal(el);
@@ -1147,10 +1159,16 @@
     switch (method) {
       case 'list':
         return list();
-      case 'snapshot':
+      case 'snapshot': {
+        const id = String(params?.id ?? '');
+        if (!id || id.length > 64) throw new Error('bad terminal id');
         return snapshot(params);
-      case 'input':
+      }
+      case 'input': {
+        const id = String(params?.id ?? '');
+        if (!id || id.length > 64) throw new Error('bad terminal id');
         return input(params);
+      }
       default:
         throw new Error('unknown method ' + method);
     }

@@ -8,26 +8,78 @@ export interface Config {
   token: string;
 }
 
+const DEFAULT_PORT = 47653;
+const MIN_TOKEN_LENGTH = 16;
+
+function configDir(): string {
+  return path.join(os.homedir(), '.web-shell-mcp');
+}
+
+function validate(raw: any, file: string): Config {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`config file ${file} must contain a JSON object with "port" and "token". Fix it or move it away; a new token is only generated when the file does not exist.`);
+  }
+  const port = raw.port;
+  const token = raw.token;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`config file ${file} has an invalid "port" (${JSON.stringify(port)}); expected an integer 1-65535.`);
+  }
+  if (typeof token !== 'string' || token.length < MIN_TOKEN_LENGTH) {
+    throw new Error(`config file ${file} has an invalid "token"; expected a string of at least ${MIN_TOKEN_LENGTH} characters.`);
+  }
+  return { port, token };
+}
+
+function freshConfig(): Config {
+  return { port: DEFAULT_PORT, token: crypto.randomBytes(24).toString('hex') };
+}
+
+/**
+ * Load the local pairing config.
+ *
+ * - missing file: create it (mode 0700 dir / 0600 file), tolerating a concurrent
+ *   first creation by another server process;
+ * - unreadable, corrupt or invalid file: fail loudly instead of silently
+ *   minting a new token (which would invalidate the user's pairing).
+ */
 export function loadConfig(): { config: Config; path: string } {
-  const dir = path.join(os.homedir(), '.web-shell-mcp');
+  const dir = configDir();
   const file = path.join(dir, 'config.json');
-  let raw: any = {};
+
+  let text: string;
   try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {}
-  let changed = false;
-  if (!raw || typeof raw !== 'object') raw = {};
-  if (!Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) {
-    raw.port = 47653;
-    changed = true;
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT') {
+      throw new Error(`cannot read ${file}: ${e?.message || e}`);
+    }
+    return { config: createConfig(dir, file), path: file };
   }
-  if (typeof raw.token !== 'string' || raw.token.length < 16) {
-    raw.token = crypto.randomBytes(24).toString('hex');
-    changed = true;
+
+  let raw: any;
+  try {
+    raw = JSON.parse(text);
+  } catch (e: any) {
+    throw new Error(`config file ${file} is not valid JSON (${e?.message || e}). Fix it or move it away; the token will not be regenerated automatically.`);
   }
-  if (changed) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ port: raw.port, token: raw.token }, null, 2) + '\n', { mode: 0o600 });
+  return { config: validate(raw, file), path: file };
+}
+
+function createConfig(dir: string, file: string): Config {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const config = freshConfig();
+  const body = JSON.stringify(config, null, 2) + '\n';
+  try {
+    fs.writeFileSync(file, body, { mode: 0o600, flag: 'wx' });
+    return config;
+  } catch (e: any) {
+    if (e?.code !== 'EEXIST') throw e;
+    // Another process won the race: use what it wrote.
+    const text = fs.readFileSync(file, 'utf8');
+    try {
+      return validate(JSON.parse(text), file);
+    } catch (inner: any) {
+      throw new Error(`another process created ${file} while starting, but it is not usable: ${inner?.message || inner}`);
+    }
   }
-  return { config: { port: raw.port, token: raw.token }, path: file };
 }

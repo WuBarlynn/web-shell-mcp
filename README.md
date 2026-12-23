@@ -144,6 +144,7 @@ npm run build
 - xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。
 - 会话句柄与浏览器文档绑定：页面刷新、iframe 重建、终端重新挂载都会让旧句柄失效；server 与扩展的协议版本需成对升级（旧扩展仍可工作，但会标注 `EXTENSION_OUTDATED`）。
 - 同一终端同一时刻只允许一个写入者（由 owner 进程裁决，跨 MCP 客户端生效）；运行结束后若结果未确认，需先读屏再继续写入。
+- canvas/hterm 终端需要在其所属面板内找到唯一的隐藏输入框；若页面同时暴露多个无法区分的候选（例如两个相同的 textarea），输入会以 `INPUT_AMBIGUOUS` 拒绝，而不是猜一个。
 - canvas 终端输入依赖页面处理合成键盘事件（绝大多数 jQuery/原生监听器都会处理；若页面校验 `isTrusted` 则无效——目前未见到此类堡垒机）。
 - 云桌面（RDP/VNC 位图模式，`putImageData`/`drawImage` 整屏位图）不是文本终端，不做文本重建，不支持。
 - 输出超过终端 scrollback 容量（xterm 默认 1000 行左右）会被截断（`truncated: true`）；canvas/hterm 只有当前视口。
@@ -154,6 +155,9 @@ npm run build
 ## 安全
 
 - 桥只监听 `127.0.0.1`，连接需 token（`hello` 握手，sha256 常数时间比较）；token 存于 `~/.web-shell-mcp/config.json`（0600）。
+- 配置只在**文件不存在**时生成；文件损坏、JSON 非法或字段无效会直接报错退出，不会静默重建 token 让你重配对。首次创建使用独占写，多个 server 同时启动不会互相覆盖。
+- `list_sessions` 默认只返回来源信息：URL 去掉查询串、片段和用户信息（保留 scheme/host/port/path），标题折叠空白并限长。
+- 输入绑定只在终端自身面板内寻找唯一的隐藏输入框；出现多个无法区分的候选时返回 `INPUT_AMBIGUOUS` 并拒绝发送，绝不回退到整页搜索框/登录框。
 - 扩展权限：`host_permissions: <all_urls>`（为了覆盖任意堡垒机域名）；如只需固定几台，把 `manifest.json` 里的 `matches`/`host_permissions` 收窄到对应域名即可。
 - 建议客户端侧按需确认高危命令；所有经桥的命令天然出现在终端回显里，便于审计。
 

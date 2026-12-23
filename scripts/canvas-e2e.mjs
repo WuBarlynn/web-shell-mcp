@@ -536,6 +536,33 @@ function parseWrapper(cmd) {
       s = await snap(xid);
       log('X3 wrapper works on xcloud-layout terminal', s && s.text.includes('中文-wrapped') && s.text.includes('WSM:' + WRAP_ID + ':E:0!'), s && s.text);
     }
+
+    // ---------- ambiguous input targets must be refused, not guessed ----------
+    const aHost = document.createElement('div');
+    aHost.style.cssText = 'position:relative;width:800px;height:200px';
+    const aCanvas = document.createElement('canvas');
+    aCanvas.width = 800;
+    aCanvas.height = 200;
+    const aTa1 = document.createElement('textarea');
+    aTa1.style.cssText = 'position:absolute;left:-9999px;top:0';
+    const aTa2 = document.createElement('textarea');
+    aTa2.style.cssText = 'position:absolute;left:-9999px;top:0';
+    aHost.append(aCanvas, aTa1, aTa2);
+    document.getElementById('stage').appendChild(aHost);
+    const aCtx = aCanvas.getContext('2d');
+    aCtx.font = '15px monospace';
+    aCtx.textBaseline = 'top';
+    aCtx.fillStyle = '#eee';
+    for (let r0 = 0; r0 < 6; r0++) for (let c0 = 0; c0 < 30; c0++) aCtx.fillText('x', c0 * 10, r0 * 18 + 2);
+    await sleep(60);
+    r = await rpc('list');
+    const amb = (r.result.terminals || []).find((t) => t.mode === 'canvas' && t.height === 200);
+    log('X4 ambiguous-input canvas discovered', !!amb, r.result.terminals);
+    if (amb) {
+      const aIn = await rpc('input', { id: amb.id, data: 'echo nope\r' });
+      log('X4b ambiguous input targets are refused', aIn.ok === false && /INPUT_AMBIGUOUS/.test(aIn.error || ''), aIn);
+      log('X4c no keystrokes reached either field', aTa1.value === '' && aTa2.value === '', { a: aTa1.value, b: aTa2.value });
+    }
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
   }

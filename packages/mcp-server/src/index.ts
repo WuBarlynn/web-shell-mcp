@@ -10,7 +10,14 @@ import { registerTools } from './tools.js';
 // dist/ in the release zip).
 const pkg = createRequire(import.meta.url)('../package.json') as { version?: string };
 
-const { config, path } = loadConfig();
+let loaded: ReturnType<typeof loadConfig>;
+try {
+  loaded = loadConfig();
+} catch (e: any) {
+  console.error(`[web-shell-mcp] ${e?.message || e}`);
+  process.exit(1);
+}
+const { config, path } = loaded;
 const bridge = new Bridge(config.port, config.token);
 let mode: string;
 try {
