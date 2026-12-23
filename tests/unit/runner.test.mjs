@@ -156,6 +156,16 @@ test('timeout with on_timeout=report leaves the command running (no Ctrl+C)', as
   assert.ok(r.output.length > 0);
 });
 
+test('R08: output_mode=raw preserves trailing spaces while normalized trims them', async () => {
+  const shell = makeFakeShell();
+  const raw = await run(shell, { command: 'echo tail  ', outputMode: 'raw' });
+  assert.equal(raw.output_mode, 'raw');
+  assert.equal(raw.output, 'tail  ');
+  const normalized = await run(shell, { command: 'echo tail  ' });
+  assert.equal(normalized.output_mode, 'normalized');
+  assert.equal(normalized.output, 'tail');
+});
+
 test('timeout with on_timeout=interrupt sends exactly one Ctrl+C and the session recovers', async () => {
   const shell = makeFakeShell();
   const r = await run(shell, { command: 'hang', timeoutMs: 400, onTimeout: 'interrupt' });
@@ -170,13 +180,38 @@ test('timeout with on_timeout=interrupt sends exactly one Ctrl+C and the session
   assert.equal(after.output, 'recovered');
 });
 
-test('a late completion is still found on the post-deadline backfill', async () => {
+test('R06: a completion that appears only after the deadline is reported as TIMEOUT without a post-deadline backfill', async () => {
   const shell = makeFakeShell();
-  shell.state.holdEnd = 6; // appears on the final scrollback read
-  const r = await run(shell, { command: 'echo late', timeoutMs: 500 }, {});
-  assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(r.timed_out, false);
-  assert.equal(r.output, 'late');
+  shell.state.holdEnd = 6; // would only appear on an extra history read
+  let historyReads = 0;
+  const { deps } = makeDeps(shell, {
+    snapshot: async (view) => {
+      if (view.scrollback) historyReads++;
+      return shell.snapshot(view);
+    },
+  });
+  const r = await runShellCommand({ runId: ID, timeoutMs: 500, command: 'echo late' }, deps);
+  assert.equal(r.ok, false);
+  assert.equal(r.timed_out, true);
+  assert.equal(r.output_source, 'screen_tail');
+  assert.equal(historyReads, 0, 'the exhausted budget must not start a 4s backfill');
+});
+
+test('R06: post-dispatch snapshots read the buffer tail, not the user viewport', async () => {
+  const shell = makeFakeShell();
+  const views = [];
+  const { deps } = makeDeps(shell, {
+    snapshot: async (view) => {
+      views.push(view);
+      return shell.snapshot(view);
+    },
+  });
+  const r = await runShellCommand({ runId: ID, timeoutMs: 800, command: 'echo tail-view' }, deps);
+  assert.equal(r.ok, true);
+  assert.deepEqual(views[0], { scrollback: false, view: 'viewport' });
+  assert.ok(views.length > 1);
+  assert.ok(views.slice(1).every((v) => v.view === 'tail'), JSON.stringify(views));
+  assert.equal(r.output, 'tail-view');
 });
 
 test('output that scrolled past the viewport is recovered from history', async () => {

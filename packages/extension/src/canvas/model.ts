@@ -23,6 +23,9 @@ export interface CanvasModel {
   seq: number;
   lastPx: number;
   lastTouch: number;
+  /** Bitmap size the model was built for; a resize invalidates the grid. */
+  w: number;
+  h: number;
 }
 
 const ctxModels = new WeakMap<CanvasRenderingContext2D, CanvasModel>();
@@ -51,13 +54,39 @@ function rebuildBuckets(m: CanvasModel): void {
   }
 }
 
+function ensureSize(m: CanvasModel): void {
+  const c = m.canvas;
+  if (c.width === m.w && c.height === m.h) return;
+  // Resizing clears the bitmap; previously captured glyph coordinates no
+  // longer describe what is on screen.
+  m.w = c.width;
+  m.h = c.height;
+  m.items = [];
+  m.buckets.clear();
+  m.clears++;
+}
+
 function modelFor(ctx: CanvasRenderingContext2D): CanvasModel {
   let m = ctxModels.get(ctx);
   if (!m) {
-    m = { canvas: ctx.canvas, items: [], buckets: new Map(), ops: 0, imageOps: 0, clears: 0, seq: 0, lastPx: 12, lastTouch: Date.now() };
+    m = {
+      canvas: ctx.canvas,
+      items: [],
+      buckets: new Map(),
+      ops: 0,
+      imageOps: 0,
+      clears: 0,
+      seq: 0,
+      lastPx: 12,
+      lastTouch: Date.now(),
+      w: ctx.canvas.width,
+      h: ctx.canvas.height,
+    };
     ctxModels.set(ctx, m);
     canvasModels.set(ctx.canvas, m);
     canvasModelSet.add(m);
+  } else {
+    ensureSize(m);
   }
   return m;
 }
@@ -171,6 +200,7 @@ export function installCanvasHooks(): void {
   patch('clearRect', (ctx, a) => {
     const m = ctxModels.get(ctx);
     if (!m) return;
+    ensureSize(m);
     const x = +a[0], y = +a[1], w = +a[2], h = +a[3];
     if (x <= 0 && y <= 0 && w >= m.canvas.width * 0.8 && h >= m.canvas.height * 0.8) {
       // full-canvas clear: reset everything, even items outside the nominal bounds
@@ -185,6 +215,7 @@ export function installCanvasHooks(): void {
   patch('fillRect', (ctx, a) => {
     const m = ctxModels.get(ctx);
     if (!m) return;
+    ensureSize(m);
     const w = +a[2];
     const h = +a[3];
     const px = m.lastPx || 12;
@@ -195,6 +226,7 @@ export function installCanvasHooks(): void {
   patch('putImageData', (ctx, a) => {
     const m = ctxModels.get(ctx);
     if (!m) return;
+    ensureSize(m);
     m.imageOps++;
     const img: any = a[0];
     const w = img && img.width;
@@ -204,8 +236,10 @@ export function installCanvasHooks(): void {
   patch('drawImage', (ctx, a) => {
     const m = ctxModels.get(ctx);
     if (!m) return;
+    ensureSize(m);
     const img: any = a[0];
     const srcModel: CanvasModel | undefined = img && img.getContext ? canvasModels.get(img) : undefined;
+    if (srcModel) ensureSize(srcModel);
     if (a.length >= 9) {
       const sx = +a[1], sy = +a[2], sw = +a[3], sh = +a[4];
       const dx = +a[5], dy = +a[6], dw = +a[7], dh = +a[8];
@@ -221,6 +255,17 @@ export function installCanvasHooks(): void {
         return;
       }
       eraseRect(m, dx, dy, dw, dh);
+    } else if (a.length >= 3) {
+      // drawImage(image, dx, dy): keep the destination offset. The old branch
+      // copied at 0,0 and lost the position.
+      const dx = +a[1], dy = +a[2];
+      const sw = srcModel ? srcModel.canvas.width : img?.width || m.canvas.width;
+      const sh = srcModel ? srcModel.canvas.height : img?.height || m.canvas.height;
+      if (srcModel && (srcModel === m || srcModel.items.length)) {
+        copyRegion(m, srcModel, 0, 0, sw, sh, dx, dy, sw, sh);
+        return;
+      }
+      eraseRect(m, dx, dy, sw, sh);
     } else {
       if (srcModel && (srcModel === m || srcModel.items.length)) {
         copyRegion(m, srcModel, 0, 0, srcModel.canvas.width, srcModel.canvas.height, 0, 0, m.canvas.width, m.canvas.height);

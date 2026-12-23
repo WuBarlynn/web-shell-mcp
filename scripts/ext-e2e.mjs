@@ -530,6 +530,17 @@ try {
   const waitJson = JSON.parse(await run('wait_for', { session: sid, pattern: '^typed-e2e$', timeout_ms: 3000 }));
   assert(waitJson.matched === true && waitJson.line === 'typed-e2e', 'wait_for sees typed output', waitJson);
 
+  const actSend = await run('send_input', {
+    session: sid,
+    actions: [
+      { type: 'text', text: 'echo actions-e2e' },
+      { type: 'key', key: 'enter' },
+    ],
+  });
+  assert(/Sent 2 action/.test(actSend), 'send_input actions reach the instance channel', actSend);
+  const actWait = JSON.parse(await run('wait_for', { session: sid, pattern: '^actions-e2e$', timeout_ms: 3000 }));
+  assert(actWait.matched === true, 'wait_for sees action-typed output', actWait);
+
   const screenText = await run('read_screen', { session: sid });
   assert(screenText.includes('alt_screen=false') && screenText.includes('[root@bastion ~]#'), 'read_screen returns real terminal screen', screenText);
 
@@ -592,7 +603,7 @@ try {
   );
 
   // ---------- manually bound DOM-grid terminal tab ----------
-  await cdpSend('Target.createTarget', { url: gridUrl });
+  const gridTarget = await cdpSend('Target.createTarget', { url: gridUrl });
   const gsid = await waitFor(async () => {
     const r = await client.callTool({ name: 'list_sessions', arguments: {} });
     if (r.isError) return null;
@@ -746,6 +757,27 @@ try {
   assert(persisted.port === cfg.port && persisted.token === cfg.token, 'settings stored from popup match config', { port: persisted.port, tokenLen: persisted.token ? persisted.token.length : 0 });
   const buttons = await evalPopup(`!!document.getElementById('refresh') && !!document.getElementById('options')`);
   assert(buttons === true, 'popup has refresh and options-page buttons', buttons);
+
+  // ---------- R09: SPA route change invalidates the path-scoped binding ----------
+  const gridAtt = await cdpSend('Target.attachToTarget', { targetId: gridTarget.targetId, flatten: true });
+  await cdpSend(
+    'Runtime.evaluate',
+    { expression: "history.pushState({}, '', '/grid-moved')", returnByValue: true },
+    gridAtt.sessionId
+  );
+  await sleep(1400);
+  const movedRead = await client.callTool({ name: 'read_screen', arguments: { session: gsid } });
+  assert(
+    movedRead.isError === true && /STALE_SESSION/.test(movedRead.content[0].text),
+    'R09 SPA path change invalidates the bound terminal handle',
+    movedRead.content[0].text
+  );
+  const movedList = await client.callTool({ name: 'list_sessions', arguments: {} });
+  assert(
+    !/\/grid-moved[\s\S]{0,200}mode=dom-grid/.test(movedList.content[0].text),
+    'R09 moved SPA path is not listed with the old binding',
+    movedList.content[0].text
+  );
 
   console.log('\nEXT E2E PASS');
 } catch (e) {

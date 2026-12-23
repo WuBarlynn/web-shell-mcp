@@ -11,6 +11,8 @@ interface FrameConn {
   docId: string;
   /** Chrome's own document id for the sender, stored separately. */
   senderDocumentId: string;
+  /** Origin Chrome attributed to the sender (includes fallback for about:blank). */
+  senderOrigin: string;
   /** False until a hello carrying the document id has been received. */
   ready: boolean;
   url: string;
@@ -137,7 +139,11 @@ function bindingForUrl(url: string): StoredBinding | null {
 function bindingParamsFor(fc: FrameConn): any {
   const b = bindingForUrl(fc.url);
   if (!b) return undefined;
-  return { read: { selector: b.read.selector }, input: b.input ? { selector: b.input.selector } : null };
+  return {
+    read: { selector: b.read.selector },
+    input: b.input ? { selector: b.input.selector } : null,
+    pathPrefix: b.pathPrefix,
+  };
 }
 
 // A revoked site must not keep a dormant binding that would silently reactivate
@@ -256,13 +262,49 @@ async function syncScripts(): Promise<void> {
   }
 }
 
-function revokeExistingFrames(): void {
-  // Already-injected scripts cannot be unpatched; close their port so no reads
-  // or writes can reach the extension until the page is reloaded.
-  for (const fc of frames.values()) {
+/** True when a permission pattern like https://host/* still covers the frame. */
+function originAllowed(origins: string[], fc: FrameConn): boolean {
+  const candidates = [fc.senderOrigin, fc.url].filter(Boolean);
+  for (const raw of candidates) {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+    if (
+      origins.some((p) => {
+        const m = /^(https?):\/\/([^/]+)\/\*$/.exec(p);
+        return !!m && `${m[1]}:` === url.protocol && m[2] === url.hostname;
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Revoke and forget only the frames that lost their permission. */
+async function revokeUnpermittedFrames(): Promise<void> {
+  let origins: string[] = [];
+  try {
+    const perms = await chrome.permissions.getAll();
+    origins = (perms.origins || []).filter((o) => /^https?:\/\//.test(o));
+  } catch {
+    return;
+  }
+  for (const [key, fc] of Array.from(frames.entries())) {
+    if (originAllowed(origins, fc)) continue;
     try {
       fc.port.postMessage({ type: 'revoke' });
     } catch {}
+    for (const p of fc.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('STALE_SESSION: this site lost its permission; call list_sessions again after re-authorizing'));
+    }
+    fc.pending.clear();
+    if (frames.get(key) === fc) frames.delete(key);
   }
 }
 
@@ -301,33 +343,45 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
           // Do not expose a frame before the content script announced its
           // document id; otherwise a session handle could be issued for an
           // identity we cannot invalidate on navigation.
-          if (!fc.ready || !fc.docId) return [];
+          if (!fc.ready || !fc.docId) return { sessions: [], failed: 0 };
           try {
             const bp = bindingParamsFor(fc);
             const r = await frameRpc(fc, 'list', bp ? { binding: bp } : {}, 2500);
             const list = Array.isArray(r?.terminals) ? r.terminals : [];
-            return list.map((t: any) => ({
-              // docId invalidates the id when the document is replaced.
-              key: `${fc.tabId}:${fc.frameId}:${fc.docId}:${t.id}`,
-              tabId: fc.tabId,
-              frameId: fc.frameId,
-              url: r?.url || fc.url,
-              title: r?.title || fc.title,
-              cols: t.cols,
-              rows: t.rows,
-              mode: t.mode,
-              altScreen: !!t.altScreen,
-              screen: String(t.screen || 'unknown'),
-              visible: !!t.visible,
-              confirmed: !!t.confirmed,
-            }));
+            return {
+              sessions: list.map((t: any) => ({
+                // docId invalidates the id when the document is replaced.
+                key: `${fc.tabId}:${fc.frameId}:${fc.docId}:${t.id}`,
+                tabId: fc.tabId,
+                frameId: fc.frameId,
+                url: r?.url || fc.url,
+                title: r?.title || fc.title,
+                cols: t.cols,
+                rows: t.rows,
+                mode: t.mode,
+                altScreen: !!t.altScreen,
+                screen: String(t.screen || 'unknown'),
+                visible: !!t.visible,
+                confirmed: !!t.confirmed,
+              })),
+              failed: 0,
+            };
           } catch {
-            return [];
+            // Distinguish "no terminals" from "this frame did not answer".
+            return { sessions: [], failed: 1 };
           }
         })
       );
-      send({ type: 'res', id: m.id, ok: true, result: { sessions: parts.flat() } });
-    } else if (m.method === 'snapshot' || m.method === 'input') {
+      send({
+        type: 'res',
+        id: m.id,
+        ok: true,
+        result: {
+          sessions: parts.flatMap((p) => p.sessions),
+          partial: parts.reduce((n, p) => n + p.failed, 0),
+        },
+      });
+    } else if (m.method === 'snapshot' || m.method === 'input' || m.method === 'actions') {
       const key = String(m.params?.key || '');
       const km = /^(\d+):(\d+):([A-Za-z0-9_-]{0,64}):(t\d+)$/.exec(key);
       if (!km) throw new Error('bad terminal key');
@@ -345,7 +399,7 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
         fc,
         m.method,
         { ...rest, ...(bp ? { binding: bp } : {}), id: km[4] },
-        m.method === 'snapshot' ? 4000 : 10000
+        m.method === 'snapshot' ? 4000 : m.method === 'actions' ? 15000 : 10000
       );
       send({ type: 'res', id: m.id, ok: true, result });
     } else {
@@ -437,6 +491,7 @@ chrome.runtime.onConnect.addListener((port) => {
     frameId,
     docId: '',
     senderDocumentId: String((port.sender as any)?.documentId || ''),
+    senderOrigin: String((port.sender as any)?.origin || ''),
     ready: false,
     url: port.sender?.url || '',
     title: '',
@@ -607,7 +662,7 @@ chrome.permissions.onAdded.addListener(() => {
   void syncScripts();
 });
 chrome.permissions.onRemoved.addListener(() => {
-  revokeExistingFrames();
+  void revokeUnpermittedFrames();
   void syncScripts();
   void pruneBindingsForPermissions();
 });

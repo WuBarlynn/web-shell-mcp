@@ -227,6 +227,15 @@ test('ERR record is located with its kind', () => {
   assert.equal(m.end, null);
 });
 
+test('R08: raw extraction keeps user trailing whitespace, normalized trims it', () => {
+  const lines = [row(beginRecord(ID)), row('tail  '), row(''), row(''), row(endRecord(ID, 0))];
+  const m = locateMarkers(lines, ID);
+  const normalized = extractOutput(lines, m.begin, m.end);
+  assert.equal(normalized.output, 'tail');
+  const raw = extractOutput(lines, m.begin, m.end, { preserveTrailingWhitespace: true });
+  assert.equal(raw.output, 'tail  \n\n');
+});
+
 test('physicalLines prefers rows with wrap metadata and falls back to text', () => {
   const withRows = physicalLines({ text: 'ignored', lines: [row('a', true), row('b', false)] });
   assert.deepEqual(withRows, [{ text: 'a', wrapped: true }, { text: 'b', wrapped: false }]);

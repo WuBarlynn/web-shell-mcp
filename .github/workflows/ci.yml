@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node --test tests/unit/*.test.mjs
+      - run: npm run smoke
+      - run: npm run package
+      - name: Verify release archives
+        run: |
+          EXT=$(ls dist-release/web-shell-mcp-extension-*.zip)
+          unzip -l "$EXT" | tee /tmp/ext.txt
+          if grep -q 'src/' /tmp/ext.txt; then echo 'extension zip contains source'; exit 1; fi
+          for f in background content page-hook popup options; do
+            grep -q "dist/$f.js" /tmp/ext.txt || { echo "missing dist/$f.js"; exit 1; }
+          done
+          if unzip -l dist-release/web-shell-mcp-server-*.zip | grep -q 'regex-worker.js'; then
+            echo 'stale regex-worker.js in server zip'; exit 1
+          fi
+          (cd dist-release && sha256sum -c SHA256SUMS.txt)

@@ -18,11 +18,30 @@ fs.mkdirSync(outDir, { recursive: true });
 
 // 1. extension zip
 const extDir = path.join(root, 'packages/extension');
+const expectedEntries = ['background.js', 'content.js', 'options.js', 'page-hook.js', 'popup.js'];
+const extJs = fs
+  .readdirSync(path.join(extDir, 'dist'))
+  .filter((f) => f.endsWith('.js'))
+  .sort();
+if (JSON.stringify(extJs) !== JSON.stringify(expectedEntries)) {
+  throw new Error(`unexpected extension dist entries: ${extJs.join(', ')}`);
+}
 const extZip = path.join(outDir, `web-shell-mcp-extension-v${version}.zip`);
 execFileSync('zip', ['-rq', extZip, 'manifest.json', 'popup.html', 'options.html', 'dist', 'icons', '-x', '*.DS_Store'], { cwd: extDir });
 console.log('built', path.basename(extZip));
 
 // 2. self-contained server zip
+// Refuse to ship stale compiled files whose source no longer exists (for
+// example an old regex-worker.js left behind by a previous build).
+const serverDist = path.join(root, 'packages/mcp-server/dist');
+const serverSrc = path.join(root, 'packages/mcp-server/src');
+for (const file of fs.readdirSync(serverDist, { recursive: true })) {
+  if (typeof file !== 'string' || !file.endsWith('.js')) continue;
+  const source = path.join(serverSrc, file.replace(/\.js$/, '.ts'));
+  if (!fs.existsSync(source)) {
+    throw new Error(`stale compiled file without a source: dist/${file}`);
+  }
+}
 const bundleName = `web-shell-mcp-server-v${version}`;
 const stage = path.join(outDir, bundleName);
 fs.mkdirSync(stage, { recursive: true });

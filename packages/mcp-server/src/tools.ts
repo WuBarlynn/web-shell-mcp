@@ -27,6 +27,7 @@ interface Snap {
   /** Physical rows plus known soft-wrap flags (newer page hooks). */
   lines?: PhysicalLine[];
   truncated?: boolean;
+  truncatedReason?: string;
 }
 
 const KEY_CODES: Record<string, string> = {
@@ -153,7 +154,12 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           (s) =>
             `${s.session}\n  title: ${s.title || '(none)'}\n  url: ${s.url}\n  ${s.cols}x${s.rows}  mode=${s.mode}  screen=${s.screen}  alt_screen=${s.altScreen}  confirmed=${s.confirmed ? 'true' : 'false'}${s.visible ? '' : '  (hidden/zero-size)'}${s.warnings?.length ? `\n  warnings: ${s.warnings.join(', ')}` : ''}`
         );
-        return text(`${sessions.length} terminal(s):\n\n${lines.join('\n')}\n\nUse read_screen / run_command / send_input / wait_for with one of these session ids.`);
+        const partialNote = bridge.lastListPartial
+          ? '\n\nWARNING: the listing is partial — at least one browser or frame did not answer in time. Terminals may be missing; retry before assuming a session disappeared.'
+          : '';
+        return text(
+          `${sessions.length} terminal(s):\n\n${lines.join('\n')}${partialNote}\n\nUse read_screen / run_command / send_input / wait_for with one of these session ids.`
+        );
       } catch (e: any) {
         return text(String(e?.message || e), true);
       }
@@ -202,11 +208,13 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         const maxBytes = args.max_bytes && args.max_bytes > 0 ? args.max_bytes : 0;
         let body = s.text;
         let truncated = !!s.truncated;
+        let truncatedReason = s.truncatedReason;
         if (maxLines) {
           const lines = body.split('\n');
           if (lines.length > maxLines) {
             body = lines.slice(-maxLines).join('\n');
             truncated = true;
+            truncatedReason = 'MAX_LINES';
           }
         }
         if (maxBytes) {
@@ -214,11 +222,12 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           if (cut !== body) {
             body = cut;
             truncated = true;
+            truncatedReason = 'MAX_BYTES';
           }
         }
         const cursor = s.cursor ? `${s.cursor.y + 1},${s.cursor.x + 1}` : 'n/a';
         const screen = s.screen || (s.altScreen ? 'alternate' : 'unknown');
-        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${truncated ? ' truncated=true' : ''}${maxLines ? ` max_lines=${maxLines}` : ''}${maxBytes ? ` max_bytes=${maxBytes}` : ''}`;
+        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${truncated ? ' truncated=true' : ''}${truncated ? ` truncated_reason=${truncatedReason || 'UNKNOWN'}` : ''}${maxLines ? ` max_lines=${maxLines}` : ''}${maxBytes ? ` max_bytes=${maxBytes}` : ''}`;
         return text(`${meta}\n---\n${body}`);
       } catch (e: any) {
         return text(String(e?.message || e), true);
@@ -231,8 +240,9 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Run shell command',
       description:
-        'Run a shell command in the session and return a JSON result: {run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}. ' +
+        'Run a shell command in the session and return a JSON result: {run_id, profile, output_mode, ok, exit_code, timed_out, truncated, output, delivery, interrupted}. ' +
         'The target must be confirmed as a ready shell in the extension popup first; otherwise SHELL_UNCONFIRMED is returned. ' +
+        'output_mode="normalized" (default) trims trailing whitespace; "raw" removes only the wrapper separator and keeps user trailing spaces/newlines (terminal rendering may still differ from stdout bytes). ' +
         'The command is base64-encoded into a one-line wrapper that prints explicit BEGIN/END markers, so multi-line commands, quotes and UTF-8 output are captured reliably. ' +
         'profile="posix" (default) needs a POSIX shell with base64 (bash/sh/dash/ash/zsh); profile="powershell" targets PowerShell 7 or Windows PowerShell 5.1 and additionally reports succeeded ($?) while exit_code stays null for cmdlet-only runs. ' +
         'The session must be at a normal prompt: alt_screen=true (vim/less/top) is refused. ' +
@@ -248,6 +258,10 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           .enum(['posix', 'powershell'])
           .optional()
           .describe('Command environment of the session: "posix" (default) or "powershell" (PowerShell 7 / Windows PowerShell 5.1)'),
+        output_mode: z
+          .enum(['normalized', 'raw'])
+          .optional()
+          .describe('"normalized" (default) trims trailing whitespace; "raw" keeps user trailing spaces/newlines and marks output_mode in the result'),
         on_timeout: z
           .enum(['report', 'interrupt'])
           .optional()
@@ -261,6 +275,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           command: args.command,
           timeoutMs,
           profile: args.profile === 'powershell' ? 'powershell' : 'posix',
+          outputMode: args.output_mode === 'raw' ? 'raw' : 'normalized',
           onTimeout: args.on_timeout === 'interrupt' ? 'interrupt' : 'report',
         });
         return text(JSON.stringify(result), !result.ok);
@@ -296,26 +311,35 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     },
     async (args) => {
       try {
-        let data: string;
+        type Action = { type: 'text'; text: string } | { type: 'key'; key: string };
+        let actions: Action[] | null = null;
         if (args.actions !== undefined) {
           if (args.text !== undefined || args.keys !== undefined) {
             return text('actions is mutually exclusive with text/keys; pass one form only.', true);
           }
           if (!args.actions.length) return text('actions must contain at least one item.', true);
-          const parts: string[] = [];
-          for (const a of args.actions) {
+          let chars = 0;
+          actions = args.actions.map((a) => {
             if (a.type === 'text') {
-              if (!a.text) return text('text actions must not be empty.', true);
-              parts.push(a.text);
-            } else {
-              parts.push(mapKey(a.key));
+              if (!a.text) throw new Error('text actions must not be empty.');
+              chars += a.text.length;
+              return { type: 'text' as const, text: a.text };
             }
+            // Validate the key name up front; the page hook re-validates before
+            // dispatching, so an unknown key can never half-deliver a batch.
+            mapKey(a.key);
+            return { type: 'key' as const, key: a.key };
+          });
+          if (chars > MAX_SEND_CHARS) {
+            return text(`INPUT_TOO_LARGE: refusing to send more than ${MAX_SEND_CHARS} characters in one call.`, true);
           }
-          data = parts.join('');
-        } else {
-          data = args.text ?? '';
-          for (const k of args.keys ?? []) data += mapKey(k);
         }
+        if (actions) {
+          const r = await bridge.sendInputActions(args.session, actions);
+          return text(`Sent ${actions.length} action(s)${r?.mode ? ` (via ${r.mode})` : ''}.`);
+        }
+        let data = args.text ?? '';
+        for (const k of args.keys ?? []) data += mapKey(k);
         if (!data) return text('Nothing to send: pass actions, text and/or keys.', true);
         if (data.length > MAX_SEND_CHARS) {
           return text(`INPUT_TOO_LARGE: refusing to send more than ${MAX_SEND_CHARS} characters in one call.`, true);
@@ -333,7 +357,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Wait for output pattern',
       description:
-        'Wait until a line matching a JavaScript regular expression (default) or an exact literal string appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Regex matching runs in a worker with a time budget: invalid patterns return PATTERN_INVALID, runaway patterns return PATTERN_BUDGET_EXCEEDED (prefer match_mode="literal"). Returns the matched line or times out with the last screen lines.',
+        'Wait until a line matching a JavaScript regular expression (default) or an exact literal string appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Regex matching runs in an isolated V8 context with a hard time budget: invalid patterns return PATTERN_INVALID, runaway patterns return PATTERN_BUDGET_EXCEEDED (prefer match_mode="literal"). Returns the matched line or times out with the last screen lines.',
       inputSchema: {
         session: z.string().describe('Opaque session handle from list_sessions'),
         pattern: z.string().describe('JavaScript regular expression source (default) or exact text with match_mode="literal", matched against each terminal line'),

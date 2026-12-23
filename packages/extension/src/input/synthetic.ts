@@ -2,7 +2,7 @@
 // hterm). Picks exactly one input sink inside the terminal's own panel and
 // replays the data as keydown/keypress/keyup events; ambiguity is refused
 // instead of guessing.
-import { codeForChar, fireCanvasKey, MAX_INPUT_CHARS, toDomActions, VK_BY_CHAR } from './keys';
+import { codeForChar, fireCanvasKey, MAX_INPUT_CHARS, namedKeyInfo, toDomActions, VK_BY_CHAR } from './keys';
 
 // Canvas terminals capture keyboard input through a hidden textarea/input
 // (IME support) or the focused element. Terminal containers often hold more
@@ -158,6 +158,43 @@ export function isTextInputTarget(target: HTMLElement): boolean {
   return target.isContentEditable && !blocked();
 }
 
+function typeCharacter(target: HTMLElement, ch: string, isField: boolean): void {
+  const c = ch.codePointAt(0) || 0;
+  let vk = c;
+  if (ch >= 'a' && ch <= 'z') vk = c - 32;
+  else if (ch >= 'A' && ch <= 'Z') vk = c;
+  else if (ch >= '0' && ch <= '9') vk = c;
+  else if (ch === ' ') vk = 32;
+  else if (VK_BY_CHAR[ch]) vk = VK_BY_CHAR[ch];
+  const shift = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(ch);
+  const init: KeyboardEventInit = { key: ch, code: codeForChar(ch), shiftKey: shift };
+  const keydownAccepted = fireCanvasKey(target, 'keydown', init, vk, 0);
+  // A canceled keypress means the page consumed the character itself; do not
+  // also write it into value / emit an input event.
+  const keypressAccepted = keydownAccepted ? fireCanvasKey(target, 'keypress', init, c, c) : false;
+  if (keydownAccepted && keypressAccepted) {
+    // Mirror what a real keystroke does to a focused text field: terminals that
+    // read the hidden textarea (hterm-style / IME harnesses / input-event
+    // listeners) depend on value + input event.
+    try {
+      if (isField) (target as HTMLTextAreaElement | HTMLInputElement).value += ch;
+    } catch {}
+    try {
+      target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch }));
+    } catch {}
+  }
+  fireCanvasKey(target, 'keyup', init, vk, 0);
+}
+
+function prepareTarget(target: HTMLElement): void {
+  try {
+    target.focus({ preventScroll: true });
+  } catch {}
+  try {
+    target.dispatchEvent(new FocusEvent('focus'));
+  } catch {}
+}
+
 /**
  * Send the data to one explicitly bound field (manual binding). The field is
  * validated here: a password box, hidden node, disabled or read-only control
@@ -179,39 +216,10 @@ export function syntheticKeyInputTo(target: HTMLElement, data: string) {
       'INPUT_AMBIGUOUS: the bound input field cannot accept text (hidden, disabled, read-only or password). Bind another field in the extension popup.'
     );
   }
-  try {
-    target.focus({ preventScroll: true });
-  } catch {}
-  try {
-    target.dispatchEvent(new FocusEvent('focus'));
-  } catch {}
+  prepareTarget(target);
   for (const a of toDomActions(data)) {
     if (a.kind === 'text') {
-      for (const ch of Array.from(a.data)) {
-        const c = ch.codePointAt(0) || 0;
-        let vk = c;
-        if (ch >= 'a' && ch <= 'z') vk = c - 32;
-        else if (ch >= 'A' && ch <= 'Z') vk = c;
-        else if (ch >= '0' && ch <= '9') vk = c;
-        else if (ch === ' ') vk = 32;
-        else if (VK_BY_CHAR[ch]) vk = VK_BY_CHAR[ch];
-        const shift = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(ch);
-        const init: KeyboardEventInit = { key: ch, code: codeForChar(ch), shiftKey: shift };
-        const notCanceled = fireCanvasKey(target, 'keydown', init, vk, 0);
-        if (notCanceled) {
-          fireCanvasKey(target, 'keypress', init, c, c);
-          // Mirror what a real keystroke does to a focused text field:
-          // terminals that read the hidden textarea (hterm-style / IME
-          // harnesses / input-event listeners) depend on value + input event.
-          try {
-            if (isField) (target as HTMLTextAreaElement | HTMLInputElement).value += ch;
-          } catch {}
-          try {
-            target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch }));
-          } catch {}
-        }
-        fireCanvasKey(target, 'keyup', init, vk, 0);
-      }
+      for (const ch of Array.from(a.data)) typeCharacter(target, ch, isField);
     } else if (a.key === 'Enter') {
       const init: KeyboardEventInit = { key: 'Enter', code: 'Enter' };
       const notCanceled = fireCanvasKey(target, 'keydown', init, 13, 0);
@@ -225,4 +233,66 @@ export function syntheticKeyInputTo(target: HTMLElement, data: string) {
     }
   }
   return { ok: true, mode: 'keys', via: target.tagName + (isField ? '' : ':nonfield') };
+}
+
+export interface WireAction {
+  type: 'text';
+  text: string;
+}
+export interface WireKeyAction {
+  type: 'key';
+  key: string;
+}
+export type InputAction = WireAction | WireKeyAction;
+
+/**
+ * Structured actions keep text and key boundaries intact: a literal ESC inside
+ * a text action is never re-parsed as the start of an arrow/function sequence.
+ */
+export function syntheticActionsTo(target: HTMLElement, actions: InputAction[]) {
+  const chars = actions.reduce((n, a) => n + (a.type === 'text' ? a.text.length : 0), 0);
+  if (chars > MAX_INPUT_CHARS) {
+    throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+  }
+  // Resolve every named key before dispatching anything, so an unknown key
+  // cannot leave a partially delivered batch.
+  const infos = actions.map((a) => (a.type === 'key' ? namedKeyInfo(a.key) : null));
+  if (infos.some((info, i) => actions[i].type === 'key' && !info)) {
+    const bad = actions.find((a, i) => a.type === 'key' && !infos[i]);
+    throw new Error(`INPUT_AMBIGUOUS: unknown key "${(bad as WireKeyAction).key}"`);
+  }
+  if (!isTextInputTarget(target)) {
+    throw new Error(
+      'INPUT_AMBIGUOUS: the bound input field cannot accept text (hidden, disabled, read-only or password). Bind another field in the extension popup.'
+    );
+  }
+  const isField = (() => {
+    try {
+      return target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+    } catch {
+      return false;
+    }
+  })();
+  prepareTarget(target);
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    if (a.type === 'text') {
+      for (const ch of Array.from(a.text)) typeCharacter(target, ch, isField);
+      continue;
+    }
+    const info = infos[i]!;
+    const init: KeyboardEventInit = { key: info.key, code: info.code, ctrlKey: !!info.ctrlKey };
+    const accepted = fireCanvasKey(target, 'keydown', init, info.keyCode, 0);
+    if (accepted && info.key === 'Enter') fireCanvasKey(target, 'keypress', init, 13, 13);
+    else if (accepted && !info.ctrlKey && info.key.length === 1) {
+      const code = info.key.charCodeAt(0);
+      fireCanvasKey(target, 'keypress', init, code, code);
+    }
+    fireCanvasKey(target, 'keyup', init, info.keyCode, 0);
+  }
+  return { ok: true, mode: 'keys', via: target.tagName + (isField ? '' : ':nonfield') };
+}
+
+export function syntheticActions(el: HTMLElement, actions: InputAction[]) {
+  return syntheticActionsTo(findCanvasKeyTarget(el), actions);
 }

@@ -131,9 +131,9 @@ npm run build
 | 工具 | 作用 |
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
-| `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` / `max_bytes` 只保留最后 N 行或字节预算内的尾部）；返回光标、`alt_screen` 等元信息 |
-| `run_command` | 执行 shell 命令，返回 JSON `{run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；需先在弹窗对该目标点「确认可写」；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
-| `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互；也可用有序 `actions`（text/key）替代 `text`/`keys`，整批校验后才发送 |
+| `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` / `max_bytes` 只保留最后 N 行或字节预算内的尾部）；`truncated=true` 时同时给出 `truncated_reason`（`HISTORY_LIMIT` / `WRAP_LOOKBACK` / `MAX_LINES` / `MAX_BYTES`）；返回光标、`alt_screen` 等元信息 |
+| `run_command` | 执行 shell 命令，返回 JSON `{run_id, profile, output_mode, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；需先在弹窗对该目标点「确认可写」；`profile="posix"`（默认）或 `"powershell"`；`output_mode="normalized"`（默认）去除尾部空白，`"raw"` 保留用户尾部空格/换行；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
+| `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互；也可用有序 `actions`（text/key）替代 `text`/`keys`；结构化动作保留文本与按键边界，整批校验后才发送 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`）；`match_mode="literal"` 改为精确文本查找，不做正则回溯 |
 
 工作流：`list_sessions` → `read_screen` → `run_command`；卡在交互界面时 `send_input` + `read_screen`。
@@ -144,6 +144,7 @@ npm run build
 | --- | --- |
 | `exit_code` | 命令退出码（POSIX 0–255）；只有看到完整 END 记录才给出，否则为 `null`。PowerShell 运行只在确实启动了原生进程时给出，纯 cmdlet 运行为 `null` |
 | `profile` | 本次使用的命令环境：`posix` 或 `powershell` |
+| `output_mode` | 本次使用的输出模式：`normalized` 或 `raw`；raw 只移除包装器引入的一个分隔换行，终端渲染仍可能无法逐字节还原 stdout |
 | `succeeded` | 仅 PowerShell 运行：最后一条语句的 `$?` 成功状态；`false` 表示非终止错误，不影响 `ok`（命令本身已完成） |
 | `output` | BEGIN 与 END 之间的输出；`truncated_reason` 说明为何不完整（`BEGIN_MISSING` / `OUTPUT_TOO_LONG` / `TIMEOUT`） |
 | `delivery` | `not_sent`（未写入）/ `dispatched`（已写入）/ `unknown`（无法确认是否送达） |

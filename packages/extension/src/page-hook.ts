@@ -8,8 +8,8 @@ import { canvasModels, canvasSnapshot, canvasTerminalModels, canvasTextGrid, ins
 import { idFor, invalidate, isRetired, pruneDetached, registrationFor, type TerminalIdentity } from './discovery/registry';
 import { scanPage } from './discovery/roots';
 import { domRows, resolveTerminal, type TermBuffer, type XtermLike } from './discovery/xterm';
-import { keyEv, MAX_INPUT_CHARS, toDomActions } from './input/keys';
-import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
+import { keyEv, MAX_INPUT_CHARS, namedKeyBytes, toDomActions } from './input/keys';
+import { syntheticActions, syntheticActionsTo, syntheticKeyInput, syntheticKeyInputTo, type InputAction } from './input/synthetic';
 
 (() => {
   const w = window as any;
@@ -37,7 +37,22 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
   }
 
   function boundRootFor(params: any): HTMLElement | null {
+    if (!bindingPathOk(params)) return null;
     return queryUnique(bindingSelector(params, 'read'));
+  }
+
+  // Manual bindings are scoped to one document path. Verify the live location,
+  // not a cached URL, so an SPA route change invalidates the binding at once.
+  function bindingPathOk(params: any): boolean {
+    const expected = params?.binding?.pathPrefix;
+    if (typeof expected !== 'string' || !expected) return true;
+    try {
+      const u = new URL(location.href);
+      const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+      return `${u.origin}${path}` === expected;
+    } catch {
+      return false;
+    }
   }
 
   function stale(message: string): never {
@@ -64,6 +79,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     const el = reg.el;
     const mode = reg.identity.mode;
     if (mode === 'dom-grid') {
+      if (!bindingPathOk(params)) return null;
       const selector = bindingSelector(params, 'read');
       return selector ? { mode, instance: null, binding: selector } : null;
     }
@@ -412,6 +428,67 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     return instanceInput(el, term, data);
   }
 
+  function readActions(params: any): InputAction[] {
+    const raw = params?.actions;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 256) {
+      throw new Error('ACTIONS_INVALID: actions must be a non-empty array of at most 256 items.');
+    }
+    const actions: InputAction[] = [];
+    let chars = 0;
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') throw new Error('ACTIONS_INVALID: every action must be an object.');
+      if (item.type === 'text') {
+        const text = String(item.text ?? '');
+        if (!text) throw new Error('ACTIONS_INVALID: text actions must not be empty.');
+        chars += text.length;
+        actions.push({ type: 'text', text });
+      } else if (item.type === 'key') {
+        const key = String(item.key ?? '');
+        if (!key) throw new Error('ACTIONS_INVALID: key actions need a key name.');
+        actions.push({ type: 'key', key });
+      } else {
+        throw new Error('ACTIONS_INVALID: action type must be "text" or "key".');
+      }
+    }
+    if (chars > MAX_INPUT_CHARS) {
+      throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+    }
+    return actions;
+  }
+
+  function inputActions(params: any) {
+    const { el, identity, term } = requireHandle(String(params.id), params);
+    const actions = readActions(params);
+    // Validate every named key and build the instance byte stream before any
+    // channel is invoked, so an unknown key cannot half-deliver a batch.
+    let bytes = '';
+    for (const a of actions) {
+      if (a.type === 'text') {
+        bytes += a.text;
+        continue;
+      }
+      const part = namedKeyBytes(a.key);
+      if (part === null) throw new Error(`INPUT_AMBIGUOUS: unknown key "${a.key}"`);
+      bytes += part;
+    }
+    if (identity.mode === 'dom-grid') {
+      const target = queryUnique(bindingSelector(params, 'input'));
+      if (!target) {
+        throw new Error(
+          'INPUT_AMBIGUOUS: this manually bound terminal has no usable input field. Bind one in the extension popup or use read_screen only.'
+        );
+      }
+      return syntheticActionsTo(target, actions);
+    }
+    if (identity.mode === 'canvas' || identity.mode === 'hterm') return syntheticActions(el, actions);
+    if (identity.mode === 'dom' || !term) {
+      const ta = el.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
+      if (!ta) throw new Error('INPUT_AMBIGUOUS: no way to send input to this terminal');
+      return syntheticActionsTo(ta, actions);
+    }
+    return instanceInput(el, term, bytes);
+  }
+
   function handle(method: string, params: any): any {
     switch (method) {
       case 'list':
@@ -441,6 +518,11 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
         const id = String(params?.id ?? '');
         if (!id || id.length > 64) throw new Error('bad terminal id');
         return input(params);
+      }
+      case 'actions': {
+        const id = String(params?.id ?? '');
+        if (!id || id.length > 64) throw new Error('bad terminal id');
+        return inputActions(params);
       }
       default:
         throw new Error('unknown method ' + method);

@@ -61,6 +61,15 @@ function setup(shellOpts = {}, { powerShell = false } = {}) {
       }
       return shell.send(data);
     },
+    async sendInputActions(session, actions) {
+      if (bridge.failNext) {
+        const message = bridge.failNext;
+        bridge.failNext = null;
+        throw new Error(message);
+      }
+      bridge.lastActions = actions;
+      return { mode: 'actions' };
+    },
   };
   registerTools(server, bridge);
   return { shell, tools, bridge };
@@ -92,6 +101,15 @@ test('run_command propagates a split non-zero exit code (R2) through the tool la
   const out = json(await tools.get('run_command')({ session: SESSION, command: 'exit 123' }));
   assert.equal(out.exit_code, 123);
   assert.equal(out.timed_out, false);
+});
+
+test('run_command output_mode=raw preserves user trailing spaces', async () => {
+  const { tools } = setup();
+  const out = json(await tools.get('run_command')({ session: SESSION, command: 'echo tail  ', output_mode: 'raw' }));
+  assert.equal(out.output_mode, 'raw');
+  assert.equal(out.output, 'tail  ');
+  const normalized = json(await tools.get('run_command')({ session: SESSION, command: 'echo tail  ' }));
+  assert.equal(normalized.output, 'tail');
 });
 
 test('run_command profile=powershell reaches the runner and reports succeeded without a fake exit code', async () => {
@@ -136,6 +154,7 @@ test('read_screen max_lines keeps the newest lines and marks the result truncate
   assert.equal(res.isError, undefined);
   const out = res.content[0].text;
   assert.match(out, /truncated=true/);
+  assert.match(out, /truncated_reason=MAX_LINES/);
   assert.match(out, /max_lines=4/);
   const body = out.split('\n---\n')[1];
   const lines = body.split('\n');
@@ -150,6 +169,7 @@ test('read_screen max_bytes keeps a UTF-8-safe tail and marks truncation', async
   assert.equal(res.isError, undefined);
   const out = res.content[0].text;
   assert.match(out, /truncated=true/);
+  assert.match(out, /truncated_reason=MAX_BYTES/);
   assert.match(out, /max_bytes=60/);
   const body = out.split('\n---\n')[1];
   assert.ok(Buffer.byteLength(body, 'utf8') <= 60, String(Buffer.byteLength(body, 'utf8')));
@@ -159,29 +179,27 @@ test('read_screen max_bytes keeps a UTF-8-safe tail and marks truncation', async
   assert.equal(body.includes('\ufffd'), false);
 });
 
-test('send_input actions are dispatched in order and validated before sending', async () => {
-  const { tools, shell } = setup();
-  const ok = await tools.get('send_input')({
-    session: SESSION,
-    actions: [
-      { type: 'text', text: 'ab' },
-      { type: 'key', key: 'enter' },
-      { type: 'text', text: 'cd' },
-    ],
-  });
+test('send_input actions keep text/key boundaries and are validated before sending', async () => {
+  const { tools, bridge } = setup();
+  const actions = [
+    { type: 'text', text: 'ab' },
+    { type: 'key', key: 'enter' },
+    { type: 'text', text: 'cd' },
+  ];
+  const ok = await tools.get('send_input')({ session: SESSION, actions });
   assert.equal(ok.isError, undefined);
-  assert.match(ok.content[0].text, /Sent 5 char/);
-  assert.equal(shell.state.sends[shell.state.sends.length - 1], 'ab\rcd');
+  assert.match(ok.content[0].text, /Sent 3 action/);
+  assert.deepEqual(bridge.lastActions, actions);
 
-  const before = shell.state.sends.length;
+  const before = bridge.lastActions;
   const badKey = await tools.get('send_input')({ session: SESSION, actions: [{ type: 'key', key: 'nope' }] });
   assert.equal(badKey.isError, true);
-  assert.equal(shell.state.sends.length, before);
+  assert.equal(bridge.lastActions, before);
 
   const mixed = await tools.get('send_input')({ session: SESSION, text: 'x', actions: [{ type: 'text', text: 'y' }] });
   assert.equal(mixed.isError, true);
   assert.match(mixed.content[0].text, /mutually exclusive/);
-  assert.equal(shell.state.sends.length, before);
+  assert.equal(bridge.lastActions, before);
 
   const empty = await tools.get('send_input')({ session: SESSION, actions: [] });
   assert.equal(empty.isError, true);

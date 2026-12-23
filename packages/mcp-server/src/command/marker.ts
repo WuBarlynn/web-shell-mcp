@@ -82,6 +82,12 @@ export interface LocateLimits {
 export interface ExtractLimits {
   /** Maximum output characters kept; the tail is preserved. */
   maxChars?: number;
+  /**
+   * Keep user trailing whitespace. Only the single separator newline printed by
+   * the wrapper before the END record is removed; terminal rendering still
+   * cannot guarantee the original stdout bytes.
+   */
+  preserveTrailingWhitespace?: boolean;
 }
 
 export interface ExtractResult {
@@ -339,7 +345,13 @@ export function extractOutput(
   }
   // The wrapper prints BEGIN on its own line; drop that one separator.
   if (out.startsWith('\n')) out = out.slice(1);
-  out = out.replace(/\s+$/, '');
+  if (limits.preserveTrailingWhitespace) {
+    // Remove only the wrapper's separator newline before the END record; a
+    // newline that belongs to the command output stays.
+    if (out.endsWith('\n')) out = out.slice(0, -1);
+  } else {
+    out = out.replace(/\s+$/, '');
+  }
 
   const maxChars = limits.maxChars ?? 60000;
   if (out.length > maxChars) {

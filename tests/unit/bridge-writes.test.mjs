@@ -58,10 +58,11 @@ async function setup(confirmed = true) {
   const url = `ws://127.0.0.1:${port}`;
   const bridge = new Bridge(port, TOKEN);
   assert.equal(await bridge.start(), 'primary');
-  const state = { inputRequests: [], holdFirst: null };
+  const state = { inputRequests: [], actionRequests: [], holdFirst: null, holdSnapshot: null, heldSnapshot: null, partial: false };
   const browser = await openClient(url, { type: 'hello', token: TOKEN, proto: 2 }, (ws, m) => {
     if (m.method === 'list') {
       reply(ws, m, true, {
+        partial: state.partial ? 1 : 0,
         sessions: [
           {
             key: '1:0:doc-a:t1',
@@ -80,6 +81,10 @@ async function setup(confirmed = true) {
       return;
     }
     if (m.method === 'snapshot') {
+      if (state.holdSnapshot) {
+        state.heldSnapshot = { ws, m };
+        return;
+      }
       reply(ws, m, true, { mode: 'instance', text: '$ ', cols: 80, rows: 24, altScreen: false, screen: 'normal', lines: [] });
       return;
     }
@@ -95,6 +100,11 @@ async function setup(confirmed = true) {
         return;
       }
       reply(ws, m, true, { ok: true, mode: 'core' });
+      return;
+    }
+    if (m.method === 'actions') {
+      state.actionRequests.push(m.params?.actions);
+      reply(ws, m, true, { ok: true, mode: 'actions' });
       return;
     }
     reply(ws, m, true, {});
@@ -173,6 +183,62 @@ test('R04: an unconfirmed direct-input failure freezes the target until read_scr
     await assert.rejects(ctx.bridge.sendInput(ctx.sid, 'after-blip'), /RUN_UNCERTAIN/);
     await ctx.bridge.requestSession(ctx.sid, 'snapshot', { scrollback: false }, 1000, true);
     await ctx.bridge.sendInput(ctx.sid, 'after-verify');
+  } finally {
+    closeAll(ctx);
+  }
+});
+
+test('R07: structured actions reach the browser unchanged', async () => {
+  const ctx = await setup();
+  try {
+    const actions = [
+      { type: 'text', text: '\x1b[A' },
+      { type: 'key', key: 'f1' },
+      { type: 'text', text: ':q' },
+    ];
+    const r = await ctx.bridge.sendInputActions(ctx.sid, actions);
+    assert.equal(r.mode, 'actions');
+    assert.deepEqual(ctx.state.actionRequests, [actions]);
+  } finally {
+    closeAll(ctx);
+  }
+});
+
+test('R10: only the socket a request was written to may answer it', async () => {
+  const ctx = await setup();
+  let other;
+  try {
+    const url = `ws://127.0.0.1:${ctx.bridge.port}`;
+    other = await openClient(url, { type: 'hello', token: TOKEN, proto: 2 });
+    ctx.state.holdSnapshot = true;
+    const pending = ctx.bridge.requestSession(ctx.sid, 'snapshot', { scrollback: false }, 500, false);
+    await waitFor(() => ctx.state.heldSnapshot, 2000, 'held snapshot');
+    const id = ctx.state.heldSnapshot.m.id;
+    // The second browser guesses the request id and answers with fake content.
+    other.send(JSON.stringify({ type: 'res', id, ok: true, result: { text: 'FAKE-FROM-OTHER-SOCKET' } }));
+    await new Promise((r) => setTimeout(r, 80));
+    const held = ctx.state.heldSnapshot;
+    reply(held.ws, held.m, true, { mode: 'instance', text: 'REAL', cols: 80, rows: 24, altScreen: false, screen: 'normal', lines: [] });
+    const result = await pending;
+    assert.equal(result.text, 'REAL');
+  } finally {
+    try {
+      other?.close();
+    } catch {}
+    closeAll(ctx);
+  }
+});
+
+test('R10: a partial listing is reported instead of looking empty', async () => {
+  const ctx = await setup();
+  try {
+    ctx.state.partial = true;
+    const sessions = await ctx.bridge.listSessions();
+    assert.equal(sessions.length, 1);
+    assert.equal(ctx.bridge.lastListPartial, true);
+    ctx.state.partial = false;
+    await ctx.bridge.listSessions();
+    assert.equal(ctx.bridge.lastListPartial, false);
   } finally {
     closeAll(ctx);
   }

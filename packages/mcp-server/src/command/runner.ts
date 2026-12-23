@@ -23,7 +23,7 @@ export interface RunnerSnapshot {
 }
 
 export interface RunnerDeps {
-  snapshot(view: { scrollback: boolean }, timeoutMs: number): Promise<RunnerSnapshot>;
+  snapshot(view: { scrollback: boolean; view?: 'viewport' | 'tail' | 'history' }, timeoutMs: number): Promise<RunnerSnapshot>;
   send(data: string, timeoutMs: number): Promise<unknown>;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -37,6 +37,8 @@ export interface RunOptions {
   timeoutMs: number;
   /** Command environment used to wrap and complete the run (default posix). */
   profile?: 'posix' | 'powershell';
+  /** normalized (default) trims trailing whitespace; raw keeps it. */
+  outputMode?: 'normalized' | 'raw';
   /** What to do when the completion record did not arrive in time. */
   onTimeout?: TimeoutPolicy;
   runId?: string;
@@ -52,6 +54,8 @@ export interface RunResult {
   ok: boolean;
   /** Command environment that wrapped this run. */
   profile: 'posix' | 'powershell';
+  /** Whether trailing whitespace was preserved in output. */
+  output_mode: 'normalized' | 'raw';
   exit_code: number | null;
   /** PowerShell runs only: success state of the last statement ($?). */
   succeeded?: boolean;
@@ -111,10 +115,12 @@ function tailOf(snapshot: RunnerSnapshot | null): string {
 export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promise<RunResult> {
   const runId = opts.runId ?? newRunId();
   const profile = opts.profile === 'powershell' ? 'powershell' : 'posix';
+  const outputMode = opts.outputMode === 'raw' ? 'raw' : 'normalized';
   const result: RunResult = {
     run_id: runId,
     ok: false,
     profile,
+    output_mode: outputMode,
     exit_code: null,
     timed_out: false,
     truncated: false,
@@ -144,11 +150,14 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   const timeoutMs = Math.max(1, opts.timeoutMs);
   const deadline = deps.now() + timeoutMs;
   const remaining = () => deadline - deps.now();
+  // Every hop is bounded by both its own cap and the caller's remaining budget;
+  // once the budget is gone no extra backfill is started.
+  const hopTimeout = (cap: number) => Math.max(1, Math.min(cap, remaining()));
 
   // ---- precheck: never write into a full-screen program -------------------
   let pre: RunnerSnapshot;
   try {
-    pre = await deps.snapshot({ scrollback: false }, SNAPSHOT_TIMEOUT_MS);
+    pre = await deps.snapshot({ scrollback: false, view: 'viewport' }, hopTimeout(SNAPSHOT_TIMEOUT_MS));
   } catch (e) {
     return { ...result, error_code: 'SNAPSHOT_FAILED', message: errText(e) };
   }
@@ -184,9 +193,13 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   const delivery: Delivery = 'dispatched';
   opts.onDispatched?.();
 
-  const trySnapshot = async (scrollback: boolean, timeoutMs: number): Promise<RunnerSnapshot | null> => {
+  const trySnapshot = async (
+    scrollback: boolean,
+    timeoutMs: number,
+    view?: 'viewport' | 'tail' | 'history'
+  ): Promise<RunnerSnapshot | null> => {
     try {
-      return await deps.snapshot({ scrollback }, timeoutMs);
+      return await deps.snapshot({ scrollback, ...(view ? { view } : {}) }, timeoutMs);
     } catch {
       return null;
     }
@@ -214,7 +227,10 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
     // Callers only invoke this with a completion record present.
     const ps = markers.psEnd;
     const span = ps ?? markers.end!;
-    const extracted = extractOutput(lines, markers.begin, span, { maxChars: opts.maxOutputChars ?? 60000 });
+    const extracted = extractOutput(lines, markers.begin, span, {
+      maxChars: opts.maxOutputChars ?? 60000,
+      preserveTrailingWhitespace: outputMode === 'raw',
+    });
     return {
       ...result,
       ok: true,
@@ -234,10 +250,12 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
     // BEGIN is outside the viewport: one bounded history read before declaring
     // the output unattributable.
     if (allowHistory) {
-      const full = await trySnapshot(true, BACKFILL_TIMEOUT_MS);
-      if (full) {
-        const fullMarkers = locateMarkers(physicalLines(full), runId);
-        if (fullMarkers.end || fullMarkers.psEnd) return fromMarkers(full, fullMarkers);
+      if (remaining() > 0) {
+        const full = await trySnapshot(true, hopTimeout(BACKFILL_TIMEOUT_MS));
+        if (full) {
+          const fullMarkers = locateMarkers(physicalLines(full), runId);
+          if (fullMarkers.end || fullMarkers.psEnd) return fromMarkers(full, fullMarkers);
+        }
       }
     }
     return {
@@ -258,7 +276,9 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   for (;;) {
     let frame: RunnerSnapshot | null = null;
     try {
-      frame = await deps.snapshot({ scrollback: false }, SNAPSHOT_TIMEOUT_MS);
+      // Read the tail, not the user's viewport: a user scrolling up while the
+      // command runs must not hide the completion record.
+      frame = await deps.snapshot({ scrollback: false, view: 'tail' }, hopTimeout(SNAPSHOT_TIMEOUT_MS));
       consecutiveErrors = 0;
     } catch (e) {
       consecutiveErrors++;
@@ -281,7 +301,8 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   }
 
   // ---- deadline reached: one bounded history check, then report ----------
-  const full = await trySnapshot(true, BACKFILL_TIMEOUT_MS);
+  let full: RunnerSnapshot | null = null;
+  if (remaining() > 0) full = await trySnapshot(true, hopTimeout(BACKFILL_TIMEOUT_MS));
   if (full) {
     const done = await settle(locateMarkers(physicalLines(full), runId), full, false);
     if (done) return done;
@@ -297,7 +318,7 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
       interrupted = false;
     }
     await deps.sleep(150);
-    const after = await trySnapshot(false, INTERRUPT_TIMEOUT_MS);
+    const after = await trySnapshot(false, hopTimeout(INTERRUPT_TIMEOUT_MS), 'tail');
     if (after) {
       const done = await settle(locateMarkers(physicalLines(after), runId), after, true);
       if (done) return { ...done, interrupted };

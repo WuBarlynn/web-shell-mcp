@@ -77,7 +77,7 @@
         return;
       }
       if (!msg || msg.type !== 'req') return;
-      const timeout = msg.method === 'snapshot' ? 2000 : msg.method === 'pick' ? 180000 : msg.method === 'cancelPick' ? 3000 : 8000;
+      const timeout = msg.method === 'snapshot' ? 2000 : msg.method === 'pick' ? 180000 : msg.method === 'cancelPick' ? 3000 : msg.method === 'actions' ? 15000 : 8000;
       callMain(String(msg.method), msg.params || {}, timeout).then(
         (result) => {
           try {
@@ -102,6 +102,16 @@
   }
 
   connect();
+
+  // SPA routes change location.href without a reload. Re-announce so the
+  // background can re-check the exact document path (manual bindings are
+  // path-scoped) and stale handles stop resolving.
+  let lastUrl = location.href;
+  setInterval(() => {
+    if (revoked || location.href === lastUrl) return;
+    lastUrl = location.href;
+    announce(announced);
+  }, 1000);
 
   // The MAIN-world script is declared first in the manifest but give it a beat.
   (async () => {

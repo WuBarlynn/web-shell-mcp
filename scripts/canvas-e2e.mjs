@@ -271,6 +271,57 @@ function parseWrapper(cmd) {
     }
     c2.remove();
 
+    // ---------- C12: 3-arg drawImage offset + resize reset ----------
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = 360;
+    srcCanvas.height = 120;
+    srcCanvas.style.cssText = 'width:360px;height:120px';
+    const dstCanvas = document.createElement('canvas');
+    dstCanvas.width = 400;
+    dstCanvas.height = 200;
+    dstCanvas.style.cssText = 'width:400px;height:200px';
+    document.getElementById('stage').append(srcCanvas, dstCanvas);
+    const sctx2 = srcCanvas.getContext('2d');
+    sctx2.font = '15px monospace';
+    sctx2.textBaseline = 'top';
+    sctx2.fillStyle = '#fff';
+    sctx2.fillText('OFFSET', 10, 10);
+    const dctx2 = dstCanvas.getContext('2d');
+    dctx2.font = '15px monospace';
+    dctx2.textBaseline = 'top';
+    dctx2.fillStyle = '#fff';
+    dctx2.fillText('OLD', 0, 0);
+    // Enough glyphs for the model to cross the "text terminal" threshold.
+    for (let i = 0; i < 20; i++) sctx2.fillText('SRC' + i, 10 + i * 12, 60);
+    for (let i = 0; i < 20; i++) dctx2.fillText('D' + i, 200 + i * 8, 150);
+    await sleep(30);
+    r = await rpc('list');
+    const dstT = (r.result.terminals || []).find((t) => t.mode === 'canvas' && t.width === 400 && t.height === 200);
+    log('C12 offset/resize canvas discovered', !!dstT, r.result.terminals);
+    if (dstT) {
+      dctx2.drawImage(srcCanvas, 50, 80);
+      await sleep(30);
+      s = await snap(dstT.id);
+      const offsetText = (s && s.text) || '';
+      log(
+        'C12 three-argument drawImage keeps the destination offset',
+        offsetText.includes('OFFSET') && offsetText.trimStart().startsWith('OLD') && offsetText.indexOf('OFFSET') > 0,
+        offsetText
+      );
+      dctx2.fillStyle = '#000';
+      dctx2.fillRect(0, 0, 400, 200);
+      dctx2.fillStyle = '#fff';
+      dctx2.fillText('RESIZED', 5, 20);
+      await sleep(20);
+      dstCanvas.width = 460;
+      dctx2.font = '15px monospace';
+      dctx2.fillText('NEW', 5, 20);
+      await sleep(20);
+      s = await snap(dstT.id);
+      const resizedText = (s && s.text) || '';
+      log('C12 canvas resize drops the previous text model', resizedText.includes('NEW') && !resizedText.includes('RESIZED') && !resizedText.includes('OFFSET'), resizedText);
+    }
+
     // ---------- hterm-style replica (<x-screen> + <x-row>, shadow DOM) ----------
     const hHost = document.createElement('div');
     hHost.style.cssText = 'width:640px;height:144px';
@@ -656,6 +707,72 @@ function parseWrapper(cmd) {
       'R02 search box receives no focus/keys/input/value',
       searchField.value === '' && searchHits.focus === 0 && searchHits.keydown === 0 && searchHits.input === 0,
       { value: searchField.value, hits: searchHits }
+    );
+
+    // ---------- R07: named keys, CRLF and canceled keypress ----------
+    const keyHost = document.createElement('div');
+    keyHost.style.cssText = 'width:340px;height:80px';
+    const keyScreen = boundaryScreen('KEY-SCREEN');
+    const keyInput = document.createElement('textarea');
+    keyInput.className = 'cursor-input';
+    keyInput.style.cssText = 'position:absolute;left:-9999px;top:0';
+    keyHost.append(keyScreen, keyInput);
+    document.body.appendChild(keyHost);
+    const keyEvents = { keydowns: [], inputs: [] };
+    keyInput.addEventListener('keydown', (e) => keyEvents.keydowns.push({ key: e.key, code: e.code, keyCode: e.keyCode }));
+    keyInput.addEventListener('keypress', (e) => {
+      if (e.key === 'x') e.preventDefault();
+    });
+    keyInput.addEventListener('input', (e) => keyEvents.inputs.push(e.data));
+    await sleep(30);
+    const keyId = await htermIdByText('KEY-SCREEN');
+    await rpc('input', { id: keyId, data: '\x1bOP' });
+    await rpc('input', { id: keyId, data: 'A\r\nB' });
+    const f1 = keyEvents.keydowns.find((k) => k.key === 'F1');
+    const enterCount = keyEvents.keydowns.filter((k) => k.key === 'Enter').length;
+    log('R07 F1 is delivered as a named F1 key', !!f1 && f1.keyCode === 112 && f1.code === 'F1', keyEvents.keydowns);
+    log(
+      'R07 F1 is not replayed as Escape/O/P',
+      !keyEvents.keydowns.some((k) => k.key === 'O' || k.key === 'P') && keyEvents.inputs.join('') === 'AB',
+      { keydowns: keyEvents.keydowns, inputs: keyEvents.inputs }
+    );
+    log('R07 a single CRLF produces one Enter', enterCount === 1, keyEvents.keydowns);
+    keyInput.value = '';
+    const inputsBefore = keyEvents.inputs.length;
+    await rpc('input', { id: keyId, data: 'xy' });
+    const newInputs = keyEvents.inputs.slice(inputsBefore);
+    log(
+      'R07 canceled keypress does not insert text',
+      keyInput.value === 'y' && newInputs.length === 1 && newInputs[0] === 'y',
+      { value: keyInput.value, newInputs }
+    );
+
+    // Structured actions keep boundaries: text that looks like an escape
+    // sequence is not re-parsed, and unknown keys reject the whole batch.
+    const beforeActions = keyEvents.keydowns.length;
+    const act = await rpc('actions', { id: keyId, actions: [{ type: 'key', key: 'f1' }, { type: 'key', key: 'up' }] });
+    const actKeys = keyEvents.keydowns.slice(beforeActions).map((k) => k.key);
+    log(
+      'R07 structured actions preserve named keys',
+      act.ok === true && actKeys.includes('F1') && actKeys.includes('ArrowUp') && !actKeys.includes('O'),
+      { act, actKeys }
+    );
+    const beforeLiteral = keyEvents.keydowns.length;
+    const beforeLiteralInputs = keyEvents.inputs.length;
+    const literal = await rpc('actions', { id: keyId, actions: [{ type: 'text', text: '\x1b[A' }] });
+    const literalKeys = keyEvents.keydowns.slice(beforeLiteral).map((k) => k.key);
+    const literalInputs = keyEvents.inputs.slice(beforeLiteralInputs).join('');
+    log(
+      'R07 text actions are not re-parsed as escape sequences',
+      literal.ok === true && !literalKeys.includes('ArrowUp') && literalInputs === '\x1b[A',
+      { literal, literalKeys, literalInputs }
+    );
+    const beforeUnknown = keyEvents.keydowns.length;
+    const unknown = await rpc('actions', { id: keyId, actions: [{ type: 'key', key: 'nope' }] });
+    log(
+      'R07 unknown key rejects the batch before dispatch',
+      unknown.ok === false && /unknown key/.test(unknown.error || '') && keyEvents.keydowns.length === beforeUnknown,
+      { unknown, after: keyEvents.keydowns.length }
     );
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });

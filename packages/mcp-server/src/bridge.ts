@@ -101,6 +101,8 @@ export class Bridge {
   // popup. Scoped to the full target (including document and terminal id), so
   // navigation or an instance replacement cannot inherit a confirmation.
   private confirmed = new Set<string>();
+  /** True when the last listing had an unresponsive browser or frame. */
+  lastListPartial = false;
 
   // proxy-mode state
   private proxyMode = false;
@@ -246,6 +248,10 @@ export class Bridge {
         if (!this.clients.has(ws)) return;
         const p = this.pending.get(String(m.id));
         if (!p) return;
+        // Only the socket the request was written to may answer it. Ids are
+        // guessable counters, so another connected browser must not complete
+        // (or fail) someone else's request.
+        if (p.ws !== ws) return;
         this.pending.delete(String(m.id));
         clearTimeout(p.timer);
         if (m.ok) p.resolve(m.result);
@@ -323,6 +329,8 @@ export class Bridge {
         result = await this.runCommand(String(m.params?.session), m.params?.opts || {}, this.callerIdFor(ws));
       } else if (m.method === 'sendInput') {
         result = await this.sendInput(String(m.params?.session), String(m.params?.data ?? ''), this.callerIdFor(ws));
+      } else if (m.method === 'sendInputActions') {
+        result = await this.sendInputActions(String(m.params?.session), m.params?.actions, this.callerIdFor(ws));
       } else {
         throw new Error('unknown proxy method ' + String(m.method));
       }
@@ -454,6 +462,11 @@ export class Bridge {
   }
 
   private request(ws: WebSocket, method: string, params: any, timeoutMs: number): Promise<any> {
+    let inFlight = 0;
+    for (const p of this.pending.values()) if (p.ws === ws) inFlight++;
+    if (this.pending.size >= 512 || inFlight >= 64) {
+      return Promise.reject(new Error('SESSION_BUSY: too many in-flight bridge requests; retry shortly'));
+    }
     return new Promise((resolve, reject) => {
       const id = String(++this.seq);
       const timer = setTimeout(() => {
@@ -483,6 +496,7 @@ export class Bridge {
   }
 
   async listSessions(): Promise<SessionInfo[]> {
+    this.lastListPartial = false;
     if (this.proxyMode) {
       if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
       const r = await this.fwd('listSessions', {}, 6000);
@@ -501,6 +515,7 @@ export class Bridge {
         try {
           const r = await this.request(ws, 'list', {}, 3500);
           listed.add(clientId);
+          if (r?.partial) this.lastListPartial = true;
           for (const s of r?.sessions || []) {
             const parsed = parseBrowserKey(String(s?.key || ''));
             if (!parsed) continue;
@@ -532,6 +547,7 @@ export class Bridge {
         } catch {
           // One unresponsive browser must not break the listing, and must not
           // drop its handles either (it did not prove the terminals went away).
+          this.lastListPartial = true;
         }
       })
     );
@@ -651,7 +667,13 @@ export class Bridge {
           },
         },
         {
-          snapshot: (view, timeout): Promise<RunnerSnapshot> => this.request(ws, 'snapshot', { scrollback: view.scrollback, key }, timeout),
+          snapshot: (view, timeout): Promise<RunnerSnapshot> =>
+            this.request(
+              ws,
+              'snapshot',
+              { scrollback: view.scrollback, ...(view.view ? { view: view.view } : {}), key },
+              timeout
+            ),
           send: (data, timeout) => this.request(ws, 'input', { data, key }, timeout),
           now: () => Date.now(),
           sleep,
@@ -661,6 +683,33 @@ export class Bridge {
       return result;
     } finally {
       this.release(target, runId);
+    }
+  }
+
+  async sendInputActions(session: string, actions: unknown, callerId = 0): Promise<any> {
+    if (this.proxyMode) {
+      if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
+      return this.fwd('sendInputActions', { session, actions }, 15000);
+    }
+    const target = this.registry.resolve(session);
+    const list = Array.isArray(actions) ? actions : [];
+    const interrupt =
+      list.length === 1 &&
+      list[0]?.type === 'key' &&
+      String(list[0]?.key || '').trim().toLowerCase() === 'ctrl+c';
+    const opId = 'i' + crypto.randomBytes(8).toString('hex');
+    this.acquire(target, opId, callerId, 12000, interrupt);
+    try {
+      const ws = this.browserFor(target);
+      try {
+        return await this.request(ws, 'actions', { actions: list, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, 12000);
+      } catch (e: any) {
+        const message = String(e?.message || e);
+        if (!preSendErrorCode(message)) this.uncertain.add(targetKey(target));
+        throw e;
+      }
+    } finally {
+      this.release(target, opId);
     }
   }
 
