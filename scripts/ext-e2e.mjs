@@ -58,21 +58,30 @@ function runCmd(cmd) {
   for (const line of cmd.split('\n')) {
     if (line.startsWith('echo ')) lines.push(line.slice(5));
     else if (line === 'fail') { lines.push('boom'); exit = 1; }
+    else if (/^\(exit \d+\)$/.test(line)) exit = Number(line.slice(6, -1));
     else if (line.trim()) lines.push('ran: ' + line);
   }
   return { out: lines.join('\r\n'), exit };
 }
-function exec(cmd) {
-  const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-  let real = cmd, id = null;
-  if (m) {
-    real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-    id = m[2];
+// Same shape as packages/mcp-server src/command/profiles/posix.ts.
+function parseWrapper(cmd) {
+  const m = /__wsm_[0-9a-f]{8}_p=WSM:([0-9a-f]{32}):; __wsm_[0-9a-f]{8}_c=\$\(printf %s '([A-Za-z0-9+/=]*)' \| base64 -d\)/.exec(cmd);
+  if (!m) return { id: null, real: cmd, decoded: true };
+  try {
+    const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+    return { id: m[1], real: new TextDecoder().decode(bytes), decoded: true };
+  } catch {
+    return { id: m[1], real: '', decoded: false };
   }
-  const r = runCmd(real);
+}
+function exec(cmd) {
+  const w = parseWrapper(cmd);
+  if (!w.decoded) { term.write('WSM:' + w.id + ':ERR:DECODE!\r\n'); prompt(); return; }
+  const r = runCmd(w.real);
+  if (w.id) term.write('WSM:' + w.id + ':B!\r\n');
   if (r === null) { hanging = true; return; }
   if (r.out) term.write(r.out + '\r\n');
-  if (id) term.write('__WSM_' + id + '__' + r.exit + '\r\n');
+  if (w.id) term.write('WSM:' + w.id + ':E:' + r.exit + '!\r\n');
   prompt();
 }
 term.onData((d) => {
@@ -160,21 +169,30 @@ function runCmd(cmd) {
   for (const line of cmd.split('\n')) {
     if (line.startsWith('echo ')) o.push(line.slice(5));
     else if (line === 'fail') { o.push('boom'); exit = 1; }
+    else if (/^\(exit \d+\)$/.test(line)) exit = Number(line.slice(6, -1));
     else if (line.trim()) o.push('ran: ' + line);
   }
   return { o, exit };
 }
-function exec(cmd) {
-  const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-  let real = cmd, id = null;
-  if (m) {
-    real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-    id = m[2];
+// Same shape as packages/mcp-server src/command/profiles/posix.ts.
+function parseWrapper(cmd) {
+  const m = /__wsm_[0-9a-f]{8}_p=WSM:([0-9a-f]{32}):; __wsm_[0-9a-f]{8}_c=\$\(printf %s '([A-Za-z0-9+/=]*)' \| base64 -d\)/.exec(cmd);
+  if (!m) return { id: null, real: cmd, decoded: true };
+  try {
+    const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+    return { id: m[1], real: new TextDecoder().decode(bytes), decoded: true };
+  } catch {
+    return { id: m[1], real: '', decoded: false };
   }
-  const r = runCmd(real);
+}
+function exec(cmd) {
+  const w = parseWrapper(cmd);
+  if (!w.decoded) { lines.push('WSM:' + w.id + ':ERR:DECODE!'); draw(); return; }
+  const r = runCmd(w.real);
+  if (w.id) lines.push('WSM:' + w.id + ':B!');
   if (r === null) { hanging = true; return; }
   for (const l of r.o) lines.push(l);
-  if (id) lines.push('__WSM_' + id + '__' + r.exit);
+  if (w.id) lines.push('WSM:' + w.id + ':E:' + r.exit + '!');
   draw();
 }
 ta.addEventListener('keydown', (e) => {
@@ -359,8 +377,16 @@ try {
   const failJson = JSON.parse(await run('run_command', { session: sid, command: 'fail' }));
   assert(failJson.exit_code === 1 && failJson.output === 'boom', 'run_command non-zero exit code', failJson);
 
-  const hangRes = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'hang', timeout_ms: 900 } });
-  assert(hangRes.isError === true && /Timed out after 900ms/.test(hangRes.content[0].text), 'run_command timeout + Ctrl+C', hangRes.content[0].text);
+  const codeJson = JSON.parse(await run('run_command', { session: sid, command: '(exit 123)' }));
+  assert(codeJson.exit_code === 123 && codeJson.output === '', 'run_command reports 3-digit exit code 123', codeJson);
+
+  const hangRes = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'hang', timeout_ms: 900, on_timeout: 'interrupt' } });
+  const hangJson = JSON.parse(hangRes.content[0].text);
+  assert(
+    hangRes.isError === true && hangJson.timed_out === true && hangJson.interrupted === true && hangJson.delivery === 'dispatched',
+    'run_command timeout + Ctrl+C on request',
+    hangJson
+  );
 
   const afterJson = JSON.parse(await run('run_command', { session: sid, command: 'echo recovered' }));
   assert(afterJson.exit_code === 0 && afterJson.output === 'recovered', 'session usable after interrupt', afterJson);
@@ -407,8 +433,12 @@ try {
   const cFail = JSON.parse(await run('run_command', { session: csid, command: 'fail' }));
   assert(cFail.exit_code === 1 && cFail.output === 'boom', 'canvas: run_command non-zero exit code', cFail);
 
-  const cHang = await client.callTool({ name: 'run_command', arguments: { session: csid, command: 'hang', timeout_ms: 900 } });
-  assert(cHang.isError === true && /Timed out after 900ms/.test(cHang.content[0].text), 'canvas: timeout sends Ctrl+C', cHang.content[0].text);
+  const cCode = JSON.parse(await run('run_command', { session: csid, command: '(exit 123)' }));
+  assert(cCode.exit_code === 123 && cCode.output === '', 'canvas: run_command 3-digit exit code', cCode);
+
+  const cHang = await client.callTool({ name: 'run_command', arguments: { session: csid, command: 'hang', timeout_ms: 900, on_timeout: 'interrupt' } });
+  const cHangJson = JSON.parse(cHang.content[0].text);
+  assert(cHang.isError === true && cHangJson.timed_out === true && cHangJson.interrupted === true, 'canvas: timeout sends Ctrl+C on request', cHangJson);
 
   const cAfter = JSON.parse(await run('run_command', { session: csid, command: 'echo recovered' }));
   assert(cAfter.exit_code === 0 && cAfter.output === 'recovered', 'canvas: usable after interrupt', cAfter);

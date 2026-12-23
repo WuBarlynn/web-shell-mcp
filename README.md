@@ -34,9 +34,9 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
 - **输入**：xterm 实例直接调 `coreService.triggerDataEvent(data, true)`（内部用户输入路径）；xterm DOM 兜底按 xterm 源码规则合成 `input(insertText)` + 带 `keyCode` 的 `keydown`；canvas/hterm 合成**完整真实按键序列**到隐藏 textarea —— `keydown → keypress → 更新 textarea.value + input 事件 → keyup`（`keyCode/which/charCode/code` 齐全、`composed: true` 可穿 shadow DOM、遵循 `preventDefault`），兼容只认 keypress 的老式处理器和只认 input 事件的 textarea 处理器。
 - **读屏**：xterm 用 `buffer.active` 重建逻辑行（合并 `isWrapped`，带光标/alt screen）；canvas 用 hook 到的绘制模型按字体度量反推列网格；hterm 读行元素。
-- **命令完成判定**：`run_command` 把任意命令（含多行）base64 成一行
-  `eval "$(printf %s '<b64>' | base64 -d)"; echo __WSM_<id>__$?`
-  发送，轮询屏幕直到标记出现，解析退出码并从 scrollback 截出输出。标记/回显行跨越物理行折断（canvas/hterm 终端没有逻辑行）时有专门的拼接匹配；需要 bash/zsh/ash + `base64`（Linux 堡垒机标配）。
+- **命令完成判定**：`run_command` 把任意命令（含多行、引号、UTF-8）base64 后包成一行 POSIX 包装器，在当前 shell 里解码、执行，并用带随机 `runId` 的显式记录界定结果：
+  `WSM:<runId>:B!`（开始）/ `WSM:<runId>:E:<code>!`（结束，code 0–255）/ `WSM:<runId>:ERR:<kind>!`（包装器自身失败，例如没有 `base64`）。
+  回显行里不含完整记录（记录在运行时由格式串拼出），因此不会被误判为结果；记录跨越终端软折行时按 `isWrapped` 元数据在有界窗口内拼接，半截状态码（`E:1` 还没变成 `E:123!`）不会提前完成。只有 BEGIN 与 END 之间的文本算命令输出；BEGIN 已滚出时返回 `truncated=true` 和原因，不猜测。
 
 ## 扩展弹窗
 
@@ -106,16 +106,32 @@ npm run build
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回会话 id |
 | `read_screen` | 读屏（默认可见区，`scrollback=true` 含历史）；返回光标、`alt_screen` 等元信息 |
-| `run_command` | 执行 shell 命令，返回 `{exit_code, timed_out, truncated, output}`；超时自动补 Ctrl+C |
+| `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`） |
 
 工作流：`list_sessions` → `read_screen` → `run_command`；卡在交互界面时 `send_input` + `read_screen`。
 
+`run_command` 结果字段说明：
+
+| 字段 | 含义 |
+| --- | --- |
+| `exit_code` | 命令退出码（POSIX 0–255）；只有看到完整 END 记录才给出，否则为 `null` |
+| `output` | BEGIN 与 END 之间的输出；`truncated_reason` 说明为何不完整（`BEGIN_MISSING` / `OUTPUT_TOO_LONG` / `TIMEOUT`） |
+| `delivery` | `not_sent`（未写入）/ `dispatched`（已写入）/ `unknown`（无法确认是否送达） |
+| `timed_out` / `interrupted` | 是否超时、是否按 `on_timeout="interrupt"` 发过 Ctrl+C |
+| `run_id` | 本次运行的随机 id，可用于对照屏幕上的 `WSM:<run_id>:...` 记录 |
+
+写入未确认或超时后**不会自动重发**：先用 `read_screen` 核实，再决定是否重试。
+
 ## 限制与注意
 
 - `run_command` 需要 shell 处在普通提示符（`alt_screen=true` 表示 vim/less/top 之类全屏程序，会直接报错提示先退出）。canvas/hterm 模式拿不到 alt screen 状态，全屏程序里请用 `send_input` + `read_screen`。
-- canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。
+- `run_command` 的 POSIX 包装器需要 shell 里能解码 base64（bash/sh/dash/ash/zsh + `base64`，Linux 堡垒机标配）。缺解码器时包装器只输出 `ERR:DECODE`，返回 `error_code=DECODE_FAILED`，不执行任何命令。
+- 命令默认超时**不再自动发 Ctrl+C**（`on_timeout="report"`），因为盲目中断可能打断别人的操作或留下半执行状态；需要中断时显式传 `on_timeout="interrupt"`。
+- 单条命令解码后上限 48 KiB（编码后的发送行上限 70 KiB），超出直接返回 `COMMAND_TOO_LONG`，不会写入终端。
+- canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；软折行不可知，输出里的行边界按物理行保留。滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。
+- xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。
 - canvas 终端输入依赖页面处理合成键盘事件（绝大多数 jQuery/原生监听器都会处理；若页面校验 `isTrusted` 则无效——目前未见到此类堡垒机）。
 - 云桌面（RDP/VNC 位图模式，`putImageData`/`drawImage` 整屏位图）不是文本终端，不做文本重建，不支持。
 - 输出超过终端 scrollback 容量（xterm 默认 1000 行左右）会被截断（`truncated: true`）；canvas/hterm 只有当前视口。
@@ -132,9 +148,10 @@ npm run build
 ## 测试
 
 ```bash
-npm test              # = build + smoke + e2e:page + e2e:canvas + e2e:ext
-npm run smoke         # MCP server + 假浏览器客户端（协议/哨兵/超时/按键）
-npm run e2e:page      # headless Chrome + 真 xterm.js 6 测 page-hook（三种发现路径、DOM 兜底、换行合并、alt screen）
+npm test              # = build + test:unit + smoke + e2e:page + e2e:canvas + e2e:ext
+npm run test:unit     # 离线单测（node:test）：标记切分/退出码/回显/解码失败/超时策略/工具层，不需要网络或浏览器
+npm run smoke         # MCP server + 假浏览器客户端（协议/标记/超时/按键/多进程 proxy）
+npm run e2e:page      # headless Chrome + 真 xterm.js 6 测 page-hook（发现路径、DOM 兜底、换行合并、alt screen、视口/历史、重挂载）
 npm run e2e:canvas    # headless Chrome + canvas 终端复刻页（xcloud 画法：逐字符 fillText、宽字符、光标、drawImage 复制）+ hterm 复刻页
 npm run e2e:ext       # 全栈：真 Chrome 加载扩展（CDP Extensions.loadUnpacked）+ 真 MCP server + xterm 页与 canvas 页两个会话全流程
 ```

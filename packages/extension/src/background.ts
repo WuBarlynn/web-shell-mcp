@@ -201,7 +201,9 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   });
   port.onDisconnect.addListener(() => {
-    frames.delete(key);
+    // A frame can reconnect before the previous Port's disconnect arrives; only
+    // remove the registry entry when this Port is still the active one.
+    if (frames.get(key) === fc) frames.delete(key);
     for (const p of fc.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error('frame disconnected'));

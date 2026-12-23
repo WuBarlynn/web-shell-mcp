@@ -1,5 +1,6 @@
 // Smoke test: real MCP server (stdio) + fake browser extension client that
-// simulates an xterm.js terminal and a minimal shell.
+// simulates an xterm.js terminal (40 columns, soft-wrap metadata) and a minimal
+// POSIX shell that decodes the real run_command wrapper.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import WebSocket from 'ws';
+import { parsePosixCommand } from '../packages/mcp-server/dist/command/profiles/posix.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const serverEntry = path.join(root, 'packages/mcp-server/dist/index.js');
@@ -44,58 +46,104 @@ const waitFor = async (fn, ms, label) => {
 
 // ---- fake shell + browser ----
 const PROMPT = '[root@bastion ~]# ';
+// Narrow enough that result records (39-43 chars) wrap onto a second row.
+const COLS = 40;
+const ROWS = 24;
 const shell = {
-  lines: [PROMPT],
+  logical: [PROMPT],
+  cur: '',
   hang: false,
-  apply(data) {
-    if (data === '\x03') {
-      this.lines[this.lines.length - 1] += '^C';
-      this.lines.push(PROMPT);
-      this.hang = false;
-      return;
-    }
-    if (data.endsWith('\r')) {
-      this.lines[this.lines.length - 1] += data.slice(0, -1);
-      this.exec();
-      return;
-    }
-    this.lines[this.lines.length - 1] += data;
-  },
-  exec() {
-    const line = this.lines[this.lines.length - 1];
-    const m = /eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(line);
-    if (!m) {
-      // plain line typed by send_input
-      const typed = line.startsWith(PROMPT) ? line.slice(PROMPT.length) : line;
-      const out = [];
-      for (const cl of typed.split('\n')) {
-        if (cl.startsWith('echo ')) out.push(cl.slice(5));
-        else if (cl) out.push('ran: ' + cl);
+  interrupts: 0,
+  physical() {
+    const rows = [];
+    for (const line of this.logical.concat([PROMPT + this.cur])) {
+      if (line === '') {
+        rows.push({ text: '', wrapped: false });
+        continue;
       }
-      this.lines.push(...out);
-      this.lines.push(PROMPT);
+      for (let i = 0; i < line.length; i += COLS) rows.push({ text: line.slice(i, i + COLS), wrapped: i > 0 });
+    }
+    return rows;
+  },
+  execute(typed) {
+    const parsed = parsePosixCommand(typed);
+    if (!parsed) {
+      const plain = typed.trim();
+      if (!plain) return;
+      if (plain.startsWith('echo ')) this.logical.push(plain.slice(5));
+      else this.logical.push('ran: ' + plain);
       return;
     }
-    const cmd = Buffer.from(m[1], 'base64').toString('utf8');
-    const id = m[2];
-    if (cmd === 'hang') {
-      this.hang = true; // never completes until Ctrl+C
+    const { id, command } = parsed;
+    this.logical.push(`WSM:${id}:B!`);
+    if (command === 'hang') {
+      this.hang = true;
       return;
     }
     let exit = 0;
     const out = [];
-    if (cmd === 'fail') {
-      out.push('boom');
-      exit = 1;
-    } else {
-      for (const cl of cmd.split('\n')) {
-        if (cl.startsWith('echo ')) out.push(cl.slice(5));
-        else if (cl) out.push('ran: ' + cl);
+    for (const line of command.split('\n')) {
+      if (line.startsWith('echo ')) out.push(line.slice(5));
+      else if (line.startsWith('printf ')) out.push(line.slice(7));
+      else if (line === 'fail') {
+        out.push('boom');
+        exit = 1;
+      } else if (/^exit \d+$/.test(line)) exit = Number(line.split(' ')[1]);
+      else if (/^\(exit \d+\)$/.test(line)) exit = Number(line.slice(6, -1));
+      else if (line.trim()) out.push('ran: ' + line);
+    }
+    this.logical.push(...out);
+    this.logical.push(`WSM:${id}:E:${exit}!`);
+  },
+  apply(data) {
+    if (data === '\x03') {
+      this.interrupts++;
+      if (this.hang) {
+        this.hang = false;
+        this.logical.push(PROMPT + this.cur + '^C');
+        this.cur = '';
+      }
+      return;
+    }
+    for (const ch of data) {
+      if (ch === '\r' || ch === '\n') {
+        this.logical.push(PROMPT + this.cur);
+        const typed = this.cur;
+        this.cur = '';
+        this.execute(typed);
+      } else if (ch === '\x03') {
+        this.interrupts++;
+        this.hang = false;
+        this.logical.push(PROMPT + this.cur + '^C');
+        this.cur = '';
+      } else if (ch === '\x7f') {
+        this.cur = this.cur.slice(0, -1);
+      } else {
+        this.cur += ch;
       }
     }
-    this.lines.push(...out);
-    this.lines.push(`__WSM_${id}__${exit}`);
-    this.lines.push(PROMPT);
+  },
+  snapshotHang() {
+    this.hang = false;
+  },
+  snapshot(scrollback) {
+    const rows = this.physical();
+    const shown = scrollback ? rows : rows.slice(-ROWS);
+    const logical = [];
+    for (const row of shown) {
+      if (row.wrapped === true && logical.length) logical[logical.length - 1] += row.text;
+      else logical.push(row.text);
+    }
+    while (logical.length && !logical[logical.length - 1].trim()) logical.pop();
+    return {
+      mode: 'instance',
+      text: logical.join('\n'),
+      lines: shown,
+      cols: COLS,
+      rows: ROWS,
+      altScreen: false,
+      cursor: null,
+    };
   },
 };
 
@@ -134,8 +182,8 @@ function connectFakeBrowser() {
                 key: '1:0:t1',
                 url: 'https://bastion.example.com/#/terminal',
                 title: 'JumpServer test session',
-                cols: 80,
-                rows: 24,
+                cols: COLS,
+                rows: ROWS,
                 mode: 'instance',
                 altScreen: false,
                 visible: true,
@@ -144,14 +192,7 @@ function connectFakeBrowser() {
           });
         } else if (m.method === 'snapshot') {
           if (m.params.key !== '1:0:t1') throw new Error('terminal frame is gone (tab closed, navigated, or iframe removed)');
-          reply(true, {
-            mode: 'instance',
-            text: shell.lines.join('\n'),
-            cols: 80,
-            rows: 24,
-            altScreen: false,
-            cursor: { x: 0, y: Math.min(shell.lines.length - 1, 23) },
-          });
+          reply(true, shell.snapshot(!!m.params.scrollback));
         } else if (m.method === 'input') {
           shell.apply(String(m.params.data));
           reply(true, { ok: true, mode: 'core' });
@@ -205,7 +246,11 @@ try {
   const sid = 'c1:1:0:t1';
   const runEcho = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo hello world' } });
   const echoJson = JSON.parse(runEcho.content[0].text);
-  assert(echoJson.exit_code === 0 && echoJson.output === 'hello world' && echoJson.timed_out === false, 'run_command echo -> output + exit 0');
+  assert(
+    echoJson.exit_code === 0 && echoJson.output === 'hello world' && echoJson.timed_out === false,
+    'run_command echo -> output + exit 0 (records wrapped at 40 columns)'
+  );
+  assert(echoJson.ok === true && echoJson.delivery === 'dispatched' && /^[0-9a-f]{32}$/.test(echoJson.run_id), 'run_command returns run_id/delivery');
 
   const runMulti = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo a\necho b' } });
   const multiJson = JSON.parse(runMulti.content[0].text);
@@ -215,22 +260,52 @@ try {
   const failJson = JSON.parse(runFail.content[0].text);
   assert(failJson.exit_code === 1 && failJson.output === 'boom', 'run_command propagates non-zero exit code');
 
+  const runCode = await client.callTool({ name: 'run_command', arguments: { session: sid, command: '(exit 123)' } });
+  const codeJson = JSON.parse(runCode.content[0].text);
+  assert(codeJson.exit_code === 123 && codeJson.output === '', 'run_command reports a split 3-digit exit code (R2)');
+
+  const longText = 'L'.repeat(120);
+  const runLong = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo ' + longText } });
+  const longJson = JSON.parse(runLong.content[0].text);
+  assert(longJson.exit_code === 0 && longJson.output === longText, 'run_command rejoins soft-wrapped output rows');
+
   const runNoNewline = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo z' } });
   assert(JSON.parse(runNoNewline.content[0].text).output === 'z', 'run_command works after several commands');
 
-  const runHang = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'hang', timeout_ms: 800 } });
-  assert(runHang.isError === true && /Timed out after 800ms/.test(runHang.content[0].text), 'run_command timeout sends Ctrl+C and reports');
+  // Default timeout policy: report only, no Ctrl+C.
+  const runHangReport = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'hang', timeout_ms: 800 } });
+  const hangReport = JSON.parse(runHangReport.content[0].text);
+  assert(
+    runHangReport.isError === true && hangReport.timed_out === true && hangReport.interrupted === false && shell.interrupts === 0,
+    'timeout with on_timeout=report does not send Ctrl+C'
+  );
+  assert(hangReport.output_source === 'screen_tail' && hangReport.delivery === 'dispatched', 'timeout reports delivery + screen tail');
+  const ctrlC = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['ctrl+c'] } });
+  assert(!ctrlC.isError && shell.interrupts === 1, 'send_input ctrl+c recovers a reported timeout');
 
   const runAfter = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo after' } });
   const afterJson = JSON.parse(runAfter.content[0].text);
   assert(afterJson.exit_code === 0 && afterJson.output === 'after', 'session usable after timeout');
+
+  const runHangInterrupt = await client.callTool({
+    name: 'run_command',
+    arguments: { session: sid, command: 'hang', timeout_ms: 800, on_timeout: 'interrupt' },
+  });
+  const hangInterrupt = JSON.parse(runHangInterrupt.content[0].text);
+  assert(
+    runHangInterrupt.isError === true && hangInterrupt.timed_out === true && hangInterrupt.interrupted === true && shell.interrupts === 2,
+    'on_timeout=interrupt sends exactly one Ctrl+C'
+  );
+
+  const runAfterInterrupt = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo recovered' } });
+  assert(JSON.parse(runAfterInterrupt.content[0].text).output === 'recovered', 'session usable after interrupt');
 
   const sendRes = await client.callTool({ name: 'send_input', arguments: { session: sid, text: 'echo typed', keys: ['enter'] } });
   assert(!sendRes.isError && /Sent 11 char/.test(sendRes.content[0].text), 'send_input types text and Enter');
 
   const waitRes = await client.callTool({ name: 'wait_for', arguments: { session: sid, pattern: '^typed$', timeout_ms: 2000 } });
   const waitJson = JSON.parse(waitRes.content[0].text);
-  assert(waitJson.matched === true && waitJson.line === 'typed', 'wait_for matches line produced by send_input');
+  assert(waitJson.matched === true && waitJson.line === 'typed', 'wait_for matches line produced by send_input :: ' + waitRes.content[0].text.slice(0, 300));
 
   const waitMiss = await client.callTool({ name: 'wait_for', arguments: { session: sid, pattern: 'NO_SUCH_PATTERN_XYZ', timeout_ms: 400 } });
   assert(JSON.parse(waitMiss.content[0].text).timed_out === true, 'wait_for times out cleanly');
@@ -240,6 +315,9 @@ try {
 
   const badKey = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['nope'] } });
   assert(badKey.isError === true && /unknown key/.test(badKey.content[0].text), 'send_input rejects unknown key names');
+
+  const inheritedKey = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['constructor'] } });
+  assert(inheritedKey.isError === true && /unknown key/.test(inheritedKey.content[0].text), 'send_input rejects inherited Object names as keys');
 
   const badSession = await client.callTool({ name: 'read_screen', arguments: { session: 'c1:9:9:t9' } });
   assert(badSession.isError === true && /terminal frame is gone/.test(badSession.content[0].text), 'unknown terminal error is surfaced');

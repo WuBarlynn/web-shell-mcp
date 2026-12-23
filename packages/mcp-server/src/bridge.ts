@@ -19,6 +19,14 @@ interface Pending {
   resolve: (v: any) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
+  /** Socket the request was written to; a close rejects exactly these. */
+  ws: WebSocket;
+}
+
+interface ProxyPending {
+  resolve: (v: any) => void;
+  reject: (e: Error) => void;
+  timer: NodeJS.Timeout;
 }
 
 function tokenMatches(a: string, b: string): boolean {
@@ -42,7 +50,7 @@ export class Bridge {
   // proxy-mode state
   private proxyMode = false;
   private proxyWs?: WebSocket;
-  private proxyPending = new Map<string, Pending>();
+  private proxyPending = new Map<string, ProxyPending>();
   private proxySeq = 0;
   private lastKnownClients = 0;
   private closed = false;
@@ -179,6 +187,15 @@ export class Bridge {
       const cid = this.clients.get(ws);
       this.clients.delete(ws);
       if (cid !== undefined) this.clientById.delete(cid);
+      // Requests written to this socket can never be answered now; reject them
+      // immediately instead of waiting for their individual timeouts. Ids are
+      // never reused, so a late reply cannot resolve a newer request.
+      for (const [id, p] of this.pending) {
+        if (p.ws !== ws) continue;
+        this.pending.delete(id);
+        clearTimeout(p.timer);
+        p.reject(new Error('the browser connection closed before answering — call list_sessions again'));
+      }
     });
     ws.on('error', () => {});
   }
@@ -327,7 +344,7 @@ export class Bridge {
         this.pending.delete(id);
         reject(new Error(`browser did not answer "${method}" within ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, ws });
       try {
         ws.send(JSON.stringify({ type: 'req', id, method, params }));
       } catch (e: any) {

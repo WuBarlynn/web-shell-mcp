@@ -6,9 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { buildPosixCommand } from '../packages/mcp-server/dist/command/profiles/posix.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chrome = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+
+// Build the real one-line wrapper so the page mock is fed exactly what the MCP
+// server sends (no hand-written copy of the format).
+const WRAP_ID = 'abcdef0123456789abcdef0123456789';
+const WRAP_LINE = buildPosixCommand(WRAP_ID, 'echo 中文-wrapped').line;
+const BAD_ID = 'badc0de0badc0de0badc0de0badc0de0';
+const BAD_LINE = `__wsm_${BAD_ID.slice(0, 8)}_p=WSM:${BAD_ID}:; __wsm_${BAD_ID.slice(0, 8)}_c=$(printf %s '====' | base64 -d); echo should-not-run`;
 
 const html = String.raw`<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="/xterm.css">
@@ -18,6 +26,10 @@ const html = String.raw`<!doctype html><html><head><meta charset="utf-8">
 <pre id="result">PENDING</pre>
 <script src="/page-hook.js"></script>
 <script>
+const WRAPPER = ${JSON.stringify(WRAP_LINE)};
+const BAD_WRAPPER = ${JSON.stringify(BAD_LINE)};
+const WRAP_ID = ${JSON.stringify(WRAP_ID)};
+const BAD_ID = ${JSON.stringify(BAD_ID)};
 const out = [];
 function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ? undefined : detail }); }
 (async () => {
@@ -33,22 +45,30 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       for (const line of cmd.split('\n')) {
         if (line.startsWith('echo ')) lines.push(line.slice(5));
         else if (line === 'fail') { lines.push('boom'); exit = 1; }
+        else if (/^\(exit \d+\)$/.test(line)) exit = Number(line.slice(6, -1));
         else if (line.trim()) lines.push('ran: ' + line);
       }
       return { out: lines.join('\r\n'), exit };
     }
-    function exec(cmd) {
-      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-      let real = cmd, id = null;
-      if (m) {
-        const bytes = Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0));
-        real = new TextDecoder().decode(bytes);
-        id = m[2];
+    // Same shape as packages/mcp-server src/command/profiles/posix.ts.
+    function parseWrapper(cmd) {
+      const m = /__wsm_[0-9a-f]{8}_p=WSM:([0-9a-f]{32}):; __wsm_[0-9a-f]{8}_c=\$\(printf %s '([A-Za-z0-9+/=]*)' \| base64 -d\)/.exec(cmd);
+      if (!m) return { id: null, real: cmd, decoded: true };
+      try {
+        const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+        return { id: m[1], real: new TextDecoder().decode(bytes), decoded: true };
+      } catch {
+        return { id: m[1], real: '', decoded: false };
       }
-      const r = runCmd(real);
+    }
+    function exec(cmd) {
+      const w = parseWrapper(cmd);
+      if (!w.decoded) { term.write('WSM:' + w.id + ':ERR:DECODE!\r\n'); prompt(); return; }
+      const r = runCmd(w.real);
+      if (w.id) term.write('WSM:' + w.id + ':B!\r\n');
       if (r === null) { hanging = true; return; }
       if (r.out) term.write(r.out + '\r\n');
-      if (id) term.write('__WSM_' + id + '__' + r.exit + '\r\n');
+      if (w.id) term.write('WSM:' + w.id + ':E:' + r.exit + '!\r\n');
       prompt();
     }
     term.onData((d) => {
@@ -108,13 +128,28 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     r = await rpc('snapshot', { id, scrollback: false });
     log('B3 instance input reaches shell', ir.ok && ir.result.mode !== 'dom' && r.result.text.includes('inst-ok'), { ir, text: r.result && r.result.text });
 
-    // B4: run_command sentinel wrapper (same string the MCP server sends), UTF-8 output
-    const b64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo 中文-wrapped')));
-    const wrapper = 'eval "$(printf %s \'' + b64 + '\' | base64 -d)"; echo __WSM_abc123__$?';
-    await rpc('input', { id, data: wrapper + '\r' });
+    // B4: run_command wrapper (exactly the string the MCP server sends), UTF-8 output, records
+    await rpc('input', { id, data: WRAPPER + '\r' });
     await sleep(150); await settle(term);
     r = await rpc('snapshot', { id, scrollback: true });
-    log('B4 wrapper decodes, utf8 output, exit marker', r.result.text.includes('中文-wrapped') && r.result.text.includes('__WSM_abc123__0'), r.result && r.result.text);
+    log(
+      'B4 wrapper decodes, utf8 output, BEGIN/END records',
+      r.result.text.includes('中文-wrapped') &&
+        r.result.text.includes('WSM:' + WRAP_ID + ':B!') &&
+        r.result.text.includes('WSM:' + WRAP_ID + ':E:0!'),
+      r.result && r.result.text
+    );
+
+    // B4b: undecodable payload prints an ERR record and executes nothing
+    await rpc('input', { id, data: BAD_WRAPPER + '\r' });
+    await sleep(120); await settle(term);
+    r = await rpc('snapshot', { id, scrollback: true });
+    log(
+      'B4b decode failure yields ERR record, no execution',
+      r.result.text.includes('WSM:' + BAD_ID + ':ERR:DECODE!') &&
+        !r.result.text.split('\n').some((l) => l.trim() === 'should-not-run'),
+      r.result && r.result.text.slice(-600)
+    );
 
     // B5: long wrapped lines merge into one logical line
     const long = 'X'.repeat(200);
@@ -148,6 +183,49 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     log('E1 unknown terminal errors', r.ok === false && /terminal not found/.test(r.error || ''), r);
     r = await rpc('wat', {});
     log('E2 unknown method errors', r.ok === false && /unknown method/.test(r.error || ''), r);
+
+    // Phase F (R6): removing and re-mounting a node must produce a fresh usable
+    // handle, and the old handle must stop resolving.
+    const hostEl = document.getElementById('host');
+    hostEl.remove();
+    await sleep(60);
+    r = await rpc('list');
+    const whileRemoved = r.result.terminals.some((t) => t.id === id);
+    hostEl.remove();
+    document.body.appendChild(hostEl);
+    await settle(term); await sleep(80);
+    r = await rpc('list');
+    const remounted = r.result.terminals.find((t) => t.mode === 'instance' && t.cols === 80);
+    const oldSnap = await rpc('snapshot', { id, scrollback: false });
+    const newSnap = remounted ? await rpc('snapshot', { id: remounted.id, scrollback: false }) : { ok: false };
+    log(
+      'F1 re-mounted terminal is not listed while detached',
+      whileRemoved === false,
+      r.result.terminals
+    );
+    log(
+      'F2 re-mounted terminal gets a fresh, readable handle; old id is rejected',
+      !!remounted && remounted.id !== id && newSnap.ok === true && /\[root@fake ~\]#/.test(newSnap.result.text) && oldSnap.ok === false && /terminal not found/.test(oldSnap.error || ''),
+      { remounted, oldSnap, newSnap: newSnap.result && newSnap.result.text }
+    );
+
+    // Phase G (R5): viewport reads are bounded and follow viewportY; history is separate.
+    const rid = remounted && remounted.id;
+    term.write('\x1b[2J\x1b[H');
+    for (let i = 1; i <= 100; i++) term.write('L' + i + '\r\n');
+    await settle(term); await sleep(150);
+    r = await rpc('snapshot', { id: rid, scrollback: false });
+    const vpLines = r.result.text ? r.result.text.split('\n') : [];
+    log('G1 viewport read is bounded to ~24 rows', r.ok && vpLines.length <= 25, vpLines.length);
+    r = await rpc('snapshot', { id: rid, scrollback: true });
+    const histLines = r.result.text ? r.result.text.split('\n') : [];
+    log('G2 history read still contains the scrollback', r.ok && histLines.length >= 100, histLines.length);
+    term.scrollToTop();
+    await settle(term); await sleep(150);
+    r = await rpc('snapshot', { id: rid, scrollback: false });
+    const topText = r.result.text || '';
+    log('G3 scrolled viewport reads from the top, not the bottom', r.ok && !topText.includes('L100') && topText.includes('L1'), topText.split('\n').slice(0, 4));
+    term.scrollToBottom();
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
   }

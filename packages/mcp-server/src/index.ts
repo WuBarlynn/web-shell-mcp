@@ -1,9 +1,14 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
 import { Bridge } from './bridge.js';
 import { registerTools } from './tools.js';
+
+// Single source of truth: packages/mcp-server/package.json (also shipped next to
+// dist/ in the release zip).
+const pkg = createRequire(import.meta.url)('../package.json') as { version?: string };
 
 const { config, path } = loadConfig();
 const bridge = new Bridge(config.port, config.token);
@@ -22,7 +27,7 @@ if (mode === 'proxy') {
 console.error(`[web-shell-mcp] config: ${path} — paste port + token into the extension popup settings`);
 
 const server = new McpServer(
-  { name: 'web-shell-mcp', version: '0.1.0' },
+  { name: 'web-shell-mcp', version: pkg.version ?? '0.0.0' },
   {
     instructions:
       'Drives shell sessions inside web-based terminals (web bastion hosts, ttyd, etc.) through a browser extension. Workflow: call list_sessions to get a session id; read_screen to see the current screen; run_command to execute a shell command and get its output + exit code; send_input for interactive prompts (password prompts, pagers, vim, Ctrl+C); wait_for to wait for output patterns. Prefer run_command over raw keystrokes. When a session reports alt_screen=true, a full-screen program is open.',

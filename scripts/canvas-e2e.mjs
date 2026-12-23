@@ -8,17 +8,40 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { buildPosixCommand } from '../packages/mcp-server/dist/command/profiles/posix.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chrome = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+
+// Real wrapper built by the MCP server, so every replica decodes the same bytes
+// the server really sends.
+const WRAP_ID = 'abcdef0123456789abcdef0123456789';
+const WRAP_LINE = buildPosixCommand(WRAP_ID, 'echo 中文-wrapped').line;
+const BAD_ID = 'badc0de0badc0de0badc0de0badc0de0';
+const BAD_LINE = `__wsm_${BAD_ID.slice(0, 8)}_p=WSM:${BAD_ID}:; __wsm_${BAD_ID.slice(0, 8)}_c=$(printf %s '====' | base64 -d); echo should-not-run`;
 
 const html = String.raw`<!doctype html><html><head><meta charset="utf-8"><title>canvas terminal replica</title></head><body>
 <div id="stage"></div>
 <pre id="result">PENDING</pre>
 <script src="/page-hook.js"></script>
 <script>
+const WRAPPER = ${JSON.stringify(WRAP_LINE)};
+const BAD_WRAPPER = ${JSON.stringify(BAD_LINE)};
+const WRAP_ID = ${JSON.stringify(WRAP_ID)};
+const BAD_ID = ${JSON.stringify(BAD_ID)};
 const out = [];
 function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ? undefined : detail }); }
+// Same shape as packages/mcp-server src/command/profiles/posix.ts.
+function parseWrapper(cmd) {
+  const m = /__wsm_[0-9a-f]{8}_p=WSM:([0-9a-f]{32}):; __wsm_[0-9a-f]{8}_c=\$\(printf %s '([A-Za-z0-9+/=]*)' \| base64 -d\)/.exec(cmd);
+  if (!m) return { id: null, real: cmd, decoded: true };
+  try {
+    const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+    return { id: m[1], real: new TextDecoder().decode(bytes), decoded: true };
+  } catch {
+    return { id: m[1], real: '', decoded: false };
+  }
+}
 (async () => {
   try {
     // ---------- xcloud-style canvas terminal replica ----------
@@ -103,16 +126,13 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       return { o, exit };
     }
     function exec(cmd) {
-      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-      let real = cmd, id = null;
-      if (m) {
-        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-        id = m[2];
-      }
-      const r = runCmd(real);
+      const w = parseWrapper(cmd);
+      if (!w.decoded) { lines.push('WSM:' + w.id + ':ERR:DECODE!'); draw(); return; }
+      const r = runCmd(w.real);
+      if (w.id) lines.push('WSM:' + w.id + ':B!');
       if (r === null) { hanging = true; return; }
       for (const l of r.o) lines.push(l);
-      if (id) lines.push('__WSM_' + id + '__' + r.exit);
+      if (w.id) lines.push('WSM:' + w.id + ':E:' + r.exit + '!');
       draw();
     }
     ta.addEventListener('keydown', (e) => {
@@ -181,13 +201,25 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     await rpc('input', { id: cid, data: '\x03' });
     await sleep(50);
 
-    // 5. run_command sentinel wrapper through canvas keys (base64 + quotes + utf8)
-    const b64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo 中文-wrapped')));
-    const wrapper = 'eval "$(printf %s \'' + b64 + '\' | base64 -d)"; echo __WSM_abc123__$?';
-    await rpc('input', { id: cid, data: wrapper + '\r' });
+    // 5. real run_command wrapper through canvas keys (base64 + quotes + utf8 + records)
+    await rpc('input', { id: cid, data: WRAPPER + '\r' });
     await sleep(80);
     s = await snap(cid);
-    log('C7 sentinel wrapper works on canvas terminal', s && s.text.includes('中文-wrapped') && s.text.includes('__WSM_abc123__0'), s && s.text);
+    log(
+      'C7 wrapper works on canvas terminal (output + BEGIN/END)',
+      s && s.text.includes('中文-wrapped') && s.text.includes('WSM:' + WRAP_ID + ':B!') && s.text.includes('WSM:' + WRAP_ID + ':E:0!'),
+      s && s.text
+    );
+
+    // 5b. undecodable payload prints ERR and executes nothing
+    await rpc('input', { id: cid, data: BAD_WRAPPER + '\r' });
+    await sleep(80);
+    s = await snap(cid);
+    log(
+      'C7b decode failure yields ERR record on canvas',
+      s && s.text.includes('WSM:' + BAD_ID + ':ERR:DECODE!') && !s.text.split('\n').some((l) => l.trim() === 'should-not-run'),
+      s && s.text
+    );
 
     // 6. output long enough to scroll/normal wrap: marker still visible after
     await rpc('input', { id: cid, data: 'echo ' + 'y'.repeat(120) + '\r' });
@@ -271,21 +303,18 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     }
     hrender();
     function hexec(cmd) {
-      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-      let real = cmd, id = null;
-      if (m) {
-        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-        id = m[2];
-      }
-      if (real === 'hang') { hhanging = true; return; }
+      const w = parseWrapper(cmd);
+      if (!w.decoded) { hlines.push('WSM:' + w.id + ':ERR:DECODE!'); hlines = hlines.slice(-(H_ROWS - 1)); hrender(); return; }
+      if (w.id) hlines.push('WSM:' + w.id + ':B!');
+      if (w.real === 'hang') { hhanging = true; hlines = hlines.slice(-(H_ROWS - 1)); hrender(); return; }
       let exit = 0; const o = [];
-      for (const line of real.split('\n')) {
+      for (const line of w.real.split('\n')) {
         if (line.startsWith('echo ')) o.push(line.slice(5));
         else if (line === 'fail') { o.push('boom'); exit = 1; }
         else if (line.trim()) o.push('ran: ' + line);
       }
       for (const l of o) hlines.push(l);
-      if (id) hlines.push('__WSM_' + id + '__' + exit);
+      if (w.id) hlines.push('WSM:' + w.id + ':E:' + exit + '!');
       hlines = hlines.slice(-(H_ROWS - 1));
       hrender();
     }
@@ -312,12 +341,10 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       await sleep(50);
       s = await snap(ht.id);
       log('H3 hterm input executes', s && s.text.split('\n').some((l) => l.trim() === 'hterm-ok'), s && s.text);
-      const hb64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo h-wrapped')));
-      const hw = 'eval "$(printf %s \'' + hb64 + '\' | base64 -d)"; echo __WSM_def456__$?';
-      await rpc('input', { id: ht.id, data: hw + '\r' });
+      await rpc('input', { id: ht.id, data: WRAPPER + '\r' });
       await sleep(50);
       s = await snap(ht.id);
-      log('H4 hterm sentinel wrapper works', s && s.text.includes('h-wrapped') && s.text.includes('__WSM_def456__0'), s && s.text);
+      log('H4 hterm wrapper works', s && s.text.includes('中文-wrapped') && s.text.includes('WSM:' + WRAP_ID + ':E:0!'), s && s.text);
     }
 
     // ---------- input-event driven terminal replica (text only via textarea value + input event) ----------
@@ -341,21 +368,18 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     }
     irender();
     function iexec(cmd) {
-      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-      let real = cmd, id = null;
-      if (m) {
-        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-        id = m[2];
-      }
-      if (real === 'hang') return;
+      const w = parseWrapper(cmd);
+      if (!w.decoded) { ilines.push('WSM:' + w.id + ':ERR:DECODE!'); ilines = ilines.slice(-(I_ROWS - 1)); irender(); return; }
+      if (w.id) ilines.push('WSM:' + w.id + ':B!');
+      if (w.real === 'hang') { ilines = ilines.slice(-(I_ROWS - 1)); irender(); return; }
       let exit = 0; const o = [];
-      for (const line of real.split('\n')) {
+      for (const line of w.real.split('\n')) {
         if (line.startsWith('echo ')) o.push(line.slice(5));
         else if (line === 'fail') { o.push('boom'); exit = 1; }
         else if (line.trim()) o.push('ran: ' + line);
       }
       for (const l of o) ilines.push(l);
-      if (id) ilines.push('__WSM_' + id + '__' + exit);
+      if (w.id) ilines.push('WSM:' + w.id + ':E:' + exit + '!');
       ilines = ilines.slice(-(I_ROWS - 1));
       irender();
     }
@@ -387,12 +411,10 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       await sleep(50);
       s = await snap(iid);
       log('I2 input-event path delivers printable text', s && s.text.split('\n').some((l) => l.trim() === 'input-ok'), s && s.text);
-      const ib64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo i-wrapped')));
-      const iw = 'eval "$(printf %s \'' + ib64 + '\' | base64 -d)"; echo __WSM_cab789__$?';
-      await rpc('input', { id: iid, data: iw + '\r' });
+      await rpc('input', { id: iid, data: WRAPPER + '\r' });
       await sleep(50);
       s = await snap(iid);
-      log('I3 sentinel wrapper works via input events', s && s.text.includes('i-wrapped') && s.text.includes('__WSM_cab789__0'), s && s.text);
+      log('I3 wrapper works via input events', s && s.text.includes('中文-wrapped') && s.text.includes('WSM:' + WRAP_ID + ':E:0!'), s && s.text);
     }
 
     // ---------- xcloud-style replica: related-structure DOM with a decoy input before the hidden cursorInput textarea, document-level handlers ----------
@@ -439,26 +461,27 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
         xCtx.fillStyle = 'rgb(0,0,0)';
         xCtx.fillRect(0, y - 1, Math.max(10, row.length * 10), 18);
         xCtx.fillStyle = 'rgb(240,240,240)';
-        for (let c = 0; c < row.length; c++) {
-          if (row[c] !== ' ') xCtx.fillText(row[c], c * 10, y + 2);
+        // Advance by display columns so CJK glyphs occupy two cells, like the
+        // real xcloud renderer.
+        let dc = 0;
+        for (const ch of row) {
+          if (ch !== ' ') xCtx.fillText(ch, dc * 10, y + 2);
+          dc += isWide(ch) ? 2 : 1;
         }
       }
     }
     function xexec(cmd) {
-      const m = /^eval "\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)"; echo __WSM_([0-9a-f]{6})__\$\?$/.exec(cmd);
-      let real = cmd, id = null;
-      if (m) {
-        real = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-        id = m[2];
-      }
+      const w = parseWrapper(cmd);
+      if (!w.decoded) { xlines.push('WSM:' + w.id + ':ERR:DECODE!'); xdraw(); return; }
+      if (w.id) xlines.push('WSM:' + w.id + ':B!');
       let exit = 0; const o = [];
-      for (const line of real.split('\n')) {
+      for (const line of w.real.split('\n')) {
         if (line.startsWith('echo ')) o.push(line.slice(5));
         else if (line === 'fail') { o.push('boom'); exit = 1; }
         else if (line.trim()) o.push('ran: ' + line);
       }
       for (const l of o) xlines.push(l);
-      if (id) xlines.push('__WSM_' + id + '__' + exit);
+      if (w.id) xlines.push('WSM:' + w.id + ':E:' + exit + '!');
       xdraw();
     }
     // xcloud-style guards: document-level listeners, and INPUT/TEXTAREA targets
@@ -508,12 +531,10 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
       log('X2 keys reach document handlers with cursorInput target', s && s.text.split('\n').some((l) => l.trim() === 'xcloud-ok'), { input: xin, text: s && s.text });
       log('X2b no duplicate delivery (keypress skipped after preventDefault)', s && s.text.split('\n').filter((l) => l.trim() === 'xcloud-ok').length === 1 && !s.text.includes('eecchhoo'), s && s.text);
       log('X2c decoy whiteboard input untouched', xWbInput.value === '', xWbInput.value);
-      const xb64 = btoa(String.fromCharCode(...new TextEncoder().encode('echo x-wrapped')));
-      const xw = 'eval "$(printf %s \'' + xb64 + '\' | base64 -d)"; echo __WSM_fed321__$?';
-      await rpc('input', { id: xid, data: xw + '\r' });
+      await rpc('input', { id: xid, data: WRAPPER + '\r' });
       await sleep(60);
       s = await snap(xid);
-      log('X3 sentinel wrapper works on xcloud-layout terminal', s && s.text.includes('x-wrapped') && s.text.includes('__WSM_fed321__0'), s && s.text);
+      log('X3 wrapper works on xcloud-layout terminal', s && s.text.includes('中文-wrapped') && s.text.includes('WSM:' + WRAP_ID + ':E:0!'), s && s.text);
     }
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });

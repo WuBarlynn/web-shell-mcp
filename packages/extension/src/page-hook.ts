@@ -148,7 +148,9 @@
 
   function resolveTerminal(el: HTMLElement): XtermLike | null {
     const cached = elToTerm.get(el);
-    if (cached && isUsable(cached)) return cached;
+    // A cached instance is only reused while it still owns this element; apps
+    // that dispose and recreate a terminal on the same node must be re-resolved.
+    if (cached && isUsable(cached) && ownsElement(cached, el)) return cached;
     if (cached === null) {
       const missAt = elMissAt.get(el) || 0;
       if (Date.now() - missAt < 5000) return null;
@@ -542,14 +544,19 @@
   function canvasSnapshot(m: CanvasModel) {
     const g = canvasTextGrid(m);
     if (!g.text) throw new Error('canvas terminal currently has no readable text on screen');
+    const rows = g.text.split('\n');
     return {
       mode: 'canvas',
       text: g.text,
+      // Canvas text is reconstructed from glyph positions: whether a row is a
+      // soft-wrap continuation is unknowable, so it is reported as null.
+      lines: rows.map((text) => ({ text, wrapped: null })),
       cols: g.cols,
       rows: g.rows,
       altScreen: false,
       cursor: null,
       bufferLines: g.rows,
+      truncated: false,
       url: location.href,
       title: document.title,
     };
@@ -782,11 +789,13 @@
     return {
       mode: 'hterm',
       text: rows.join('\n'),
+      lines: rows.map((text) => ({ text, wrapped: null })),
       cols,
       rows: rows.length,
       altScreen: false,
       cursor: null,
       bufferLines: rows.length,
+      truncated: false,
       url: location.href,
       title: document.title,
     };
@@ -864,40 +873,116 @@
         altScreen: false,
       });
     }
-    for (const [id, el] of idToEl) if (!el.isConnected) idToEl.delete(id);
+    for (const [id, el] of idToEl) {
+      if (el.isConnected) continue;
+      // Drop both directions of the mapping (and the instance cache) so a node
+      // that is removed and re-mounted later gets a fresh, usable handle
+      // instead of handing out an id that snapshot() can no longer resolve.
+      idToEl.delete(id);
+      elToId.delete(el);
+      elToTerm.delete(el);
+      elMissAt.delete(el);
+    }
     return { url: location.href, title: document.title, terminals: terms };
   }
 
-  function snapshotOnce(el: HTMLElement, term: XtermLike | null, includeScrollback: boolean) {
-    if (term) {
-      const buf = term.buffer!.active!;
-      const total = buf.length;
-      const logical: { text: string; lastRow: number }[] = [];
-      for (let i = 0; i < total; i++) {
-        const line = buf.getLine(i);
-        const text = line ? line.translateToString(true) : '';
-        if (line && line.isWrapped && logical.length) {
-          logical[logical.length - 1].text += text;
-          logical[logical.length - 1].lastRow = i;
-        } else {
-          logical.push({ text, lastRow: i });
-        }
-      }
-      const startRow = includeScrollback ? 0 : Math.max(0, total - term.rows);
-      const lines = logical.filter((l) => l.lastRow >= startRow).map((l) => l.text);
-      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-      return {
-        mode: 'instance',
-        text: lines.join('\n'),
-        cols: term.cols,
-        rows: term.rows,
-        altScreen: buf.type === 'alternate',
-        cursor: { x: buf.cursorX, y: buf.cursorY },
-        bufferLines: total,
-        url: location.href,
-        title: document.title,
-      };
+  const HISTORY_LINE_LIMIT = 2000;
+  const WRAP_LOOKBACK_LIMIT = 64;
+
+  interface PhysRow {
+    text: string;
+    wrapped: boolean | null;
+  }
+
+  function readPhysicalRows(buf: TermBuffer, start: number, end: number): PhysRow[] {
+    const out: PhysRow[] = [];
+    for (let i = start; i < end; i++) {
+      const line = buf.getLine(i);
+      out.push({ text: line ? line.translateToString(true) : '', wrapped: line ? !!line.isWrapped : false });
     }
+    return out;
+  }
+
+  function mergeLogicalRows(rows: PhysRow[]): string[] {
+    const logical: string[] = [];
+    for (const row of rows) {
+      if (row.wrapped === true && logical.length) logical[logical.length - 1] += row.text;
+      else logical.push(row.text);
+    }
+    return logical;
+  }
+
+  // Reads only the rows that are actually needed:
+  //  - viewport: from buffer.viewportY for terminal.rows rows (plus a bounded
+  //    lookback when the first visible row is the tail of a wrapped line);
+  //  - history: a bounded tail window instead of the whole scrollback.
+  function instanceSnapshot(term: XtermLike, includeScrollback: boolean) {
+    const buf = term.buffer!.active!;
+    const total = buf.length;
+    const rows = Math.max(1, term.rows);
+    const anyBuf = buf as any;
+    const baseY = typeof anyBuf.baseY === 'number' ? anyBuf.baseY : Math.max(0, total - rows);
+    const viewportY = typeof anyBuf.viewportY === 'number' ? anyBuf.viewportY : baseY;
+
+    let start: number;
+    let end: number;
+    let truncated = false;
+    let truncatedReason: string | undefined;
+    if (includeScrollback) {
+      end = total;
+      start = Math.max(0, total - HISTORY_LINE_LIMIT);
+      if (start > 0) {
+        truncated = true;
+        truncatedReason = 'HISTORY_LIMIT';
+      }
+    } else {
+      start = Math.min(Math.max(0, viewportY), total);
+      end = Math.min(total, start + rows);
+      let back = 0;
+      let probe = start;
+      while (probe > 0 && back < WRAP_LOOKBACK_LIMIT) {
+        const line = buf.getLine(probe);
+        if (!line || !line.isWrapped) break;
+        probe--;
+        back++;
+      }
+      if (probe < start) start = probe;
+      if (start > 0 && back >= WRAP_LOOKBACK_LIMIT) {
+        truncated = true;
+        truncatedReason = 'WRAP_LOOKBACK';
+      }
+    }
+
+    const physical = readPhysicalRows(buf, start, end);
+    const logical = mergeLogicalRows(physical);
+    while (logical.length && !logical[logical.length - 1].trim()) logical.pop();
+
+    // cursorY is relative to baseY, so convert it into viewport coordinates and
+    // report null when the cursor is outside the visible area.
+    const cursorAbs = baseY + (typeof anyBuf.cursorY === 'number' ? anyBuf.cursorY : 0);
+    const cursorRow = cursorAbs - viewportY;
+    const cursor = cursorRow >= 0 && cursorRow < rows ? { x: buf.cursorX, y: cursorRow } : null;
+
+    return {
+      mode: 'instance',
+      text: logical.join('\n'),
+      lines: physical,
+      cols: term.cols,
+      rows: term.rows,
+      altScreen: buf.type === 'alternate',
+      cursor,
+      bufferLines: total,
+      viewportY,
+      baseY,
+      truncated,
+      truncatedReason,
+      url: location.href,
+      title: document.title,
+    };
+  }
+
+  function snapshotOnce(el: HTMLElement, term: XtermLike | null, includeScrollback: boolean) {
+    if (term) return instanceSnapshot(term, includeScrollback);
     const rows = domRows(el);
     if (!rows.length) throw new Error('no xterm instance found and no readable DOM rows (canvas-only renderer?)');
     const lines = rows.slice();
@@ -905,15 +990,19 @@
     return {
       mode: 'dom',
       text: lines.join('\n'),
+      // The DOM fallback cannot tell soft wraps from hard breaks.
+      lines: lines.map((text) => ({ text, wrapped: null })),
       cols: 0,
       rows: rows.length,
       altScreen: false,
       cursor: null,
       bufferLines: rows.length,
+      truncated: false,
       url: location.href,
       title: document.title,
     };
   }
+
 
   function snapshot(params: any) {
     const el = idToEl.get(String(params.id));
@@ -1017,6 +1106,11 @@
     if (el.tagName === 'X-SCREEN') return syntheticKeyInput(el, data);
     const term = resolveTerminal(el);
     if (term) {
+      let readOnly = false;
+      try {
+        readOnly = !!(term as any).options?.disableStdin;
+      } catch {}
+      if (readOnly) throw new Error('this terminal is read-only (xterm disableStdin=true)');
       try {
         const cs = term._core?.coreService;
         if (cs && typeof cs.triggerDataEvent === 'function') {

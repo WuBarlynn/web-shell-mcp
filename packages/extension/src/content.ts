@@ -1,8 +1,15 @@
 // Isolated-world content script: thin bridge between the MAIN-world page hook
 // (via window.postMessage) and the background service worker (via a Port).
+//
+// MV3 service workers are stopped aggressively, which disconnects this Port.
+// Reconnect with backoff and re-announce so the frame is registered again; stop
+// silently once the extension context itself is gone (needs a page reload).
 (() => {
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: number }>();
   let seq = 1;
+  let port: chrome.runtime.Port | null = null;
+  let announced = 0;
+  let retryMs = 250;
 
   window.addEventListener('message', (ev) => {
     if (ev.source !== window) return;
@@ -28,22 +35,56 @@
     });
   }
 
-  const port = chrome.runtime.connect({ name: 'wsm-frame' });
-
-  port.onMessage.addListener((msg: any) => {
-    if (!msg || msg.type !== 'req') return;
-    const timeout = msg.method === 'snapshot' ? 2000 : 8000;
-    callMain(String(msg.method), msg.params || {}, timeout).then(
-      (result) => port.postMessage({ type: 'res', id: msg.id, ok: true, result }),
-      (e: any) => port.postMessage({ type: 'res', id: msg.id, ok: false, error: String(e?.message || e) })
-    );
-  });
-
   function announce(terminals: number): void {
+    announced = terminals;
     try {
-      port.postMessage({ type: 'hello', terminals, url: location.href, title: document.title });
+      port?.postMessage({ type: 'hello', terminals, url: location.href, title: document.title });
     } catch {}
   }
+
+  function scheduleReconnect(): void {
+    const delay = retryMs;
+    retryMs = Math.min(retryMs * 2, 5000);
+    window.setTimeout(connect, delay);
+  }
+
+  function connect(): void {
+    let p: chrome.runtime.Port;
+    try {
+      p = chrome.runtime.connect({ name: 'wsm-frame' });
+    } catch {
+      // Extension context invalidated (update/reload): retrying cannot help.
+      return;
+    }
+    port = p;
+    retryMs = 250;
+    p.onMessage.addListener((msg: any) => {
+      if (!msg || msg.type !== 'req') return;
+      const timeout = msg.method === 'snapshot' ? 2000 : 8000;
+      callMain(String(msg.method), msg.params || {}, timeout).then(
+        (result) => {
+          try {
+            p.postMessage({ type: 'res', id: msg.id, ok: true, result });
+          } catch {}
+        },
+        (e: any) => {
+          try {
+            p.postMessage({ type: 'res', id: msg.id, ok: false, error: String(e?.message || e) });
+          } catch {}
+        }
+      );
+    });
+    p.onDisconnect.addListener(() => {
+      if (port !== p) return;
+      port = null;
+      void chrome.runtime.lastError;
+      scheduleReconnect();
+    });
+    // Re-register with the (possibly restarted) background worker.
+    announce(announced);
+  }
+
+  connect();
 
   // The MAIN-world script is declared first in the manifest but give it a beat.
   (async () => {
