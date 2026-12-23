@@ -232,7 +232,8 @@
         currentTabId = t.id ?? null;
         try {
           const u = new URL(t.url || '');
-          currentPrefix = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin + u.pathname : '';
+          const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+          currentPrefix = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin + path : '';
         } catch {
           currentPrefix = '';
         }

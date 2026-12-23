@@ -304,6 +304,9 @@ const server = http.createServer((req, res) => {
   } else if (url === '/grid') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(gridHtml);
+  } else if (url === '/grid2') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(gridHtml);
   } else if (files[url]) {
     res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'application/javascript' });
     res.end(fs.readFileSync(files[url]));
@@ -576,6 +579,54 @@ try {
   await run('send_input', { session: gsid, text: 'typed-grid', keys: ['enter'] });
   const gWait = JSON.parse(await run('wait_for', { session: gsid, pattern: 'typed-grid', timeout_ms: 3000 }));
   assert(gWait.matched === true && /typed-grid/.test(gWait.line || ''), 'dom-grid wait_for sees typed output', gWait);
+
+  // ---------- guided pick flow: popup -> background -> page -> storage ----------
+  const grid2Url = pageUrl + 'grid2';
+  const g2Target = await cdpSend('Target.createTarget', { url: grid2Url });
+  await waitFor(async () => {
+    const r = await evalOpt(`new Promise((res) => chrome.runtime.sendMessage({ type: 'popup' }, (d) => res(d)))`);
+    return r && Array.isArray(r.frames) && r.frames.some((f) => String(f.url || '').endsWith('/grid2')) ? 'ready' : null;
+  }, 10000, 'grid2 frame registered');
+  const g2TabId = await evalOpt(
+    `new Promise((res) => chrome.tabs.query({}, (tabs) => { const t = tabs.find((x) => String(x.url || '').endsWith('/grid2')); res(t ? t.id : null); }))`
+  );
+  assert(Number.isInteger(g2TabId), 'grid2 tab id resolved', g2TabId);
+  const attG2 = await cdpSend('Target.attachToTarget', { targetId: g2Target.targetId, flatten: true });
+  const evalG2 = async (expression) => {
+    const r = await cdpSend('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, attG2.sessionId);
+    if (r.exceptionDetails) throw new Error('grid2 eval failed: ' + JSON.stringify(r.exceptionDetails).slice(0, 300));
+    return r.result && r.result.value;
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Start the pick from the extension page; the call resolves after both clicks.
+  const bindFlow = evalOpt(`new Promise((res) => chrome.runtime.sendMessage({ type: 'startBinding', tabId: ${g2TabId} }, (r) => res(r)))`);
+  await sleep(400);
+  await evalG2(`document.querySelector('#grid-panel .line').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })), 'clicked'`);
+  for (let i = 0; i < 6; i++) {
+    await sleep(250);
+    await evalG2(`document.getElementById('grid-sink').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })), 'clicked'`);
+  }
+  const bindResult = await bindFlow;
+  assert(bindResult && bindResult.ok === true && bindResult.binding && bindResult.binding.input === true, 'guided pick saves read+input binding', bindResult);
+
+  const g2sid = await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError) return null;
+    return findSessionByUrl(r.content[0].text, '/grid2', 'dom-grid');
+  }, 15000, 'picked terminal discovered by MCP server');
+  assert(/^s_[A-Za-z0-9_-]+$/.test(g2sid), 'picked binding creates a dom-grid session', g2sid);
+  const g2Screen = await run('read_screen', { session: g2sid });
+  assert(g2Screen.includes('[root@grid ~]#') && g2Screen.includes('mode=dom-grid'), 'picked binding reads the terminal rows', g2Screen);
+
+  const clearRes = await evalOpt(
+    `new Promise((res) => chrome.runtime.sendMessage({ type: 'clearBinding', pathPrefix: ${JSON.stringify(grid2Url)} }, (r) => res(r)))`
+  );
+  assert(clearRes && clearRes.ok === true, 'binding cleared via popup message', clearRes);
+  await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError) return 'gone';
+    return findSessionByUrl(r.content[0].text, '/grid2', 'dom-grid') ? null : 'gone';
+  }, 8000, 'cleared binding stops listing the terminal');
 
   // ---------- extension popup (toolbar action) ----------
   const att2 = await cdpSend('Target.attachToTarget', { targetId: xtermTarget.targetId, flatten: true });

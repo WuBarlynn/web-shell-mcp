@@ -50,12 +50,17 @@ interface StoredBinding {
 
 const MAX_BINDINGS = 50;
 let bindings: StoredBinding[] = [];
+// Local writes invalidate storage reads that started earlier; otherwise an
+// in-flight reload could resurrect a binding we just cleared.
+let bindingsWriteSeq = 0;
 
 function cleanDocumentUrl(url: string): string {
   try {
     const u = new URL(url);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    return u.origin + u.pathname;
+    // Normalize a trailing slash so /console and /console/ share one binding.
+    const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+    return u.origin + path;
   } catch {
     return '';
   }
@@ -64,9 +69,11 @@ function cleanDocumentUrl(url: string): string {
 function sanitizeBinding(raw: any): StoredBinding | null {
   if (!raw || raw.version !== 1) return null;
   const origin = typeof raw.origin === 'string' ? raw.origin : '';
-  const pathPrefix = typeof raw.pathPrefix === 'string' ? raw.pathPrefix : '';
+  const rawPath = typeof raw.pathPrefix === 'string' ? raw.pathPrefix : '';
   if (!/^https?:\/\/[^\s]+$/.test(origin) || origin.length > 300) return null;
-  if (!pathPrefix.startsWith(origin + '/') || pathPrefix.length > 500) return null;
+  if (!rawPath.startsWith(origin + '/') || rawPath.length > 500) return null;
+  const pathPrefix = cleanDocumentUrl(rawPath);
+  if (!pathPrefix || !pathPrefix.startsWith(origin)) return null;
   const readSelector = raw.read?.selector;
   if (!isValidSelector(readSelector)) return null;
   const inputSelector = raw.input?.selector;
@@ -82,8 +89,13 @@ function sanitizeBinding(raw: any): StoredBinding | null {
 }
 
 function loadBindings(): Promise<void> {
+  const seq = bindingsWriteSeq;
   return new Promise((resolve) => {
     chrome.storage.local.get(['bindings'], (r) => {
+      if (seq !== bindingsWriteSeq) {
+        resolve();
+        return;
+      }
       const raw = Array.isArray(r.bindings) ? r.bindings : [];
       bindings = raw
         .map(sanitizeBinding)
@@ -95,6 +107,7 @@ function loadBindings(): Promise<void> {
 }
 
 function saveBindings(): Promise<void> {
+  bindingsWriteSeq++;
   return new Promise((resolve) => {
     chrome.storage.local.set({ bindings }, () => resolve());
   });
@@ -103,12 +116,9 @@ function saveBindings(): Promise<void> {
 function bindingForUrl(url: string): StoredBinding | null {
   const clean = cleanDocumentUrl(url);
   if (!clean) return null;
-  let best: StoredBinding | null = null;
-  for (const b of bindings) {
-    if (clean !== b.pathPrefix && !clean.startsWith(b.pathPrefix)) continue;
-    if (!best || b.pathPrefix.length > best.pathPrefix.length) best = b;
-  }
-  return best;
+  // Exact document path only: a binding saved for /grid must not apply to
+  // /grid2 or /grid-other. Navigation/route changes require re-picking.
+  return bindings.find((b) => b.pathPrefix === clean) || null;
 }
 
 function bindingParamsFor(fc: FrameConn): any {
