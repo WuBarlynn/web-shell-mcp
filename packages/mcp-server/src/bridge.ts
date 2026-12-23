@@ -126,7 +126,7 @@ export class Bridge {
 
   private listen(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const wss = new WebSocketServer({ host: '127.0.0.1', port: this.port });
+      const wss = new WebSocketServer({ host: '127.0.0.1', port: this.port, maxPayload: 4 * 1024 * 1024 });
       this.wss = wss;
       const onErr = (err: any) => {
         if (this.wss === wss) this.wss = undefined;
@@ -234,6 +234,8 @@ export class Bridge {
         return;
       }
       if (m?.type === 'res') {
+        // Browsers answer requests; peers must not be able to inject answers.
+        if (!this.clients.has(ws)) return;
         const p = this.pending.get(String(m.id));
         if (!p) return;
         this.pending.delete(String(m.id));
@@ -241,6 +243,13 @@ export class Bridge {
         if (m.ok) p.resolve(m.result);
         else p.reject(new Error(String(m.error || 'browser error')));
       } else if (m?.type === 'fwd') {
+        // Only proxy peers may forward tool calls to the owner.
+        if (!this.peerIds.has(ws)) {
+          try {
+            ws.close(4003, 'role mismatch');
+          } catch {}
+          return;
+        }
         void this.handleFwd(ws, m);
       }
     });

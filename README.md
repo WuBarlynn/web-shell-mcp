@@ -160,7 +160,7 @@ npm run build
 
 ## 安全
 
-- 桥只监听 `127.0.0.1`，连接需 token（`hello` 握手，sha256 常数时间比较）；token 存于 `~/.web-shell-mcp/config.json`（0600）。
+- 桥只监听 `127.0.0.1`，连接需 token（`hello` 握手，sha256 常数时间比较）；token 存于 `~/.web-shell-mcp/config.json`（0600）。握手角色分离：浏览器连接只应答请求，代理 peer 只能转发公开工具方法，角色不符会被断开；单条消息上限 4 MiB。
 - 配置只在**文件不存在**时生成；文件损坏、JSON 非法或字段无效会直接报错退出，不会静默重建 token 让你重配对。首次创建使用独占写，多个 server 同时启动不会互相覆盖。
 - `list_sessions` 默认只返回来源信息：URL 去掉查询串、片段和用户信息（保留 scheme/host/port/path），标题折叠空白并限长。
 - 输入绑定只在终端自身面板内寻找唯一的隐藏输入框；出现多个无法区分的候选时返回 `INPUT_AMBIGUOUS` 并拒绝发送，绝不回退到整页搜索框/登录框。
