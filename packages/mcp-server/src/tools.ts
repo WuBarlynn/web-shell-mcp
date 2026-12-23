@@ -72,6 +72,16 @@ function mapKey(token: string): string {
   );
 }
 
+const MAX_LITERAL_CHARS = 4096;
+
+/** Plain substring search over lines, keeping the newest match. */
+function findLastLiteral(needle: string, lines: string[]): { line: string | null; index: number } {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].includes(needle)) return { line: lines[i], index: i };
+  }
+  return { line: null, index: -1 };
+}
+
 export function registerTools(server: McpServer, bridge: Bridge): void {
   // Caller-supplied regexes are evaluated in a worker with a time budget so a
   // pathological pattern cannot block the MCP server.
@@ -250,35 +260,55 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Wait for output pattern',
       description:
-        'Wait until a line matching a JavaScript regular expression appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Matching runs in a worker with a time budget: invalid patterns return PATTERN_INVALID, runaway patterns return PATTERN_BUDGET_EXCEEDED (prefer literal text). Returns the matched line or times out with the last screen lines.',
+        'Wait until a line matching a JavaScript regular expression (default) or an exact literal string appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Regex matching runs in a worker with a time budget: invalid patterns return PATTERN_INVALID, runaway patterns return PATTERN_BUDGET_EXCEEDED (prefer match_mode="literal"). Returns the matched line or times out with the last screen lines.',
       inputSchema: {
         session: z.string().describe('Opaque session handle from list_sessions'),
-        pattern: z.string().describe('JavaScript regular expression source, matched against each terminal line'),
+        pattern: z.string().describe('JavaScript regular expression source (default) or exact text with match_mode="literal", matched against each terminal line'),
+        match_mode: z
+          .enum(['regex', 'literal'])
+          .optional()
+          .describe('"regex" (default) treats pattern as a regular expression; "literal" searches for the exact substring and never backtracks'),
         timeout_ms: z.number().int().optional().describe('How long to wait, in milliseconds (default 15000, max 600000)'),
       },
     },
     async (args) => {
       try {
         const pattern = args.pattern;
-        regex.validate(pattern);
+        const literal = args.match_mode === 'literal';
+        if (literal) {
+          if (!pattern) throw new Error('PATTERN_INVALID: pattern must be a non-empty string');
+          if (pattern.length > MAX_LITERAL_CHARS) {
+            throw new Error(`PATTERN_INVALID: pattern is ${pattern.length} characters; the limit is ${MAX_LITERAL_CHARS}`);
+          }
+        } else {
+          regex.validate(pattern);
+        }
         const timeoutMs = clamp(args.timeout_ms ?? 15000, 200, 600000);
         const findMatch = (s: Snap): { line: string; lines_from_end: number } | null => {
           const lines = s.text.split('\n');
-          const m = regex.findLast(pattern, lines);
+          const m = literal ? findLastLiteral(pattern, lines) : regex.findLast(pattern, lines);
           if (m.index < 0 || m.line === null) return null;
           return { line: m.line, lines_from_end: lines.length - 1 - m.index };
         };
         let last = await snap(args.session, { scrollback: true });
         const initial = findMatch(last);
-        if (initial) return text(JSON.stringify({ matched: true, already_present: true, ...initial }));
+        if (initial) return text(JSON.stringify({ matched: true, already_present: true, ...(literal ? { match_mode: 'literal' } : {}), ...initial }));
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
           await sleep(200);
           last = await snap(args.session, { scrollback: true });
           const m = findMatch(last);
-          if (m) return text(JSON.stringify({ matched: true, already_present: false, ...m }));
+          if (m) return text(JSON.stringify({ matched: true, already_present: false, ...(literal ? { match_mode: 'literal' } : {}), ...m }));
         }
-        return text(JSON.stringify({ matched: false, timed_out: true, timeout_ms: timeoutMs, tail: tailLines(last.text, 20) }));
+        return text(
+          JSON.stringify({
+            matched: false,
+            timed_out: true,
+            ...(literal ? { match_mode: 'literal' } : {}),
+            timeout_ms: timeoutMs,
+            tail: tailLines(last.text, 20),
+          })
+        );
       } catch (e: any) {
         return text(String(e?.message || e), true);
       }

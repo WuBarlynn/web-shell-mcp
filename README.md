@@ -114,7 +114,7 @@ npm run build
 | `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` 只保留最后 N 行）；返回光标、`alt_screen` 等元信息 |
 | `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
-| `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`） |
+| `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`）；`match_mode="literal"` 改为精确文本查找，不做正则回溯 |
 
 工作流：`list_sessions` → `read_screen` → `run_command`；卡在交互界面时 `send_input` + `read_screen`。
 

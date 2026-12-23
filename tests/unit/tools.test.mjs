@@ -195,6 +195,20 @@ test('wait_for rejects invalid patterns without touching the session', async () 
   const bad = await tools.get('wait_for')({ session: SESSION, pattern: '(', timeout_ms: 500 });
   assert.equal(bad.isError, true);
   assert.match(bad.content[0].text, /PATTERN_INVALID/);
+
+  const empty = await tools.get('wait_for')({ session: SESSION, pattern: '', match_mode: 'literal', timeout_ms: 500 });
+  assert.equal(empty.isError, true);
+  assert.match(empty.content[0].text, /PATTERN_INVALID/);
+});
+
+test('wait_for match_mode=literal searches for exact text instead of a regex', async () => {
+  const { tools, shell } = setup();
+  shell.state.logical.push('aab', 'a+b');
+  const hit = json(await tools.get('wait_for')({ session: SESSION, pattern: 'a+b', match_mode: 'literal', timeout_ms: 500 }));
+  assert.equal(hit.matched, true);
+  assert.equal(hit.already_present, true);
+  assert.equal(hit.match_mode, 'literal');
+  assert.equal(hit.line, 'a+b');
 });
 
 test('list_sessions and wait_for still behave', async () => {
