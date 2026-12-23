@@ -148,6 +148,7 @@ npm run build
 - xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。
 - 会话句柄与浏览器文档绑定：页面刷新、iframe 重建、终端重新挂载都会让旧句柄失效；server 与扩展的协议版本需成对升级（旧扩展仍可工作，但会标注 `EXTENSION_OUTDATED`）。
 - 同一终端同一时刻只允许一个写入者（由 owner 进程裁决，跨 MCP 客户端生效）；运行结束后若结果未确认，需先读屏再继续写入。
+- `wait_for` 的正则在一个带超时预算的隔离上下文中执行（默认 1.5s）：非法模式返回 `PATTERN_INVALID`，灾难性回溯返回 `PATTERN_BUDGET_EXCEEDED`，不会卡死 MCP server；优先用字面量或简单模式。
 - canvas/hterm 终端需要在其所属面板内找到唯一的隐藏输入框；若页面同时暴露多个无法区分的候选（例如两个相同的 textarea），输入会以 `INPUT_AMBIGUOUS` 拒绝，而不是猜一个。
 - canvas 终端输入依赖页面处理合成键盘事件（绝大多数 jQuery/原生监听器都会处理；若页面校验 `isTrusted` 则无效——目前未见到此类堡垒机）。
 - 云桌面（RDP/VNC 位图模式，`putImageData`/`drawImage` 整屏位图）不是文本终端，不做文本重建，不支持。

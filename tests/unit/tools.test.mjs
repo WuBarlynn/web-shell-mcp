@@ -144,6 +144,13 @@ test('named keys: esc works, literal-looking tokens and inherited names are reje
   assert.equal(quit.isError, undefined);
 });
 
+test('wait_for rejects invalid patterns without touching the session', async () => {
+  const { tools } = setup();
+  const bad = await tools.get('wait_for')({ session: SESSION, pattern: '(', timeout_ms: 500 });
+  assert.equal(bad.isError, true);
+  assert.match(bad.content[0].text, /PATTERN_INVALID/);
+});
+
 test('list_sessions and wait_for still behave', async () => {
   const { tools } = setup();
   const list = await tools.get('list_sessions')({});

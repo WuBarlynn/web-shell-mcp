@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { Bridge } from './bridge.js';
+import { RegexService } from './regex.js';
 import type { PhysicalLine } from './command/marker.js';
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -71,6 +72,10 @@ function mapKey(token: string): string {
 }
 
 export function registerTools(server: McpServer, bridge: Bridge): void {
+  // Caller-supplied regexes are evaluated in a worker with a time budget so a
+  // pathological pattern cannot block the MCP server.
+  const regex = new RegexService();
+
   const snap = async (session: string, scrollback: boolean, timeoutMs = 5000): Promise<Snap> =>
     (await bridge.requestSession(session, 'snapshot', { scrollback }, timeoutMs)) as Snap;
 
@@ -201,7 +206,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Wait for output pattern',
       description:
-        'Wait until a line matching a JavaScript regular expression appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Returns the matched line or times out with the last screen lines.',
+        'Wait until a line matching a JavaScript regular expression appears in the session. If a matching line is already on screen/scrollback it returns immediately with already_present=true; otherwise it waits for a NEW matching line. Matching runs in a worker with a time budget: invalid patterns return PATTERN_INVALID, runaway patterns return PATTERN_BUDGET_EXCEEDED (prefer literal text). Returns the matched line or times out with the last screen lines.',
       inputSchema: {
         session: z.string().describe('Opaque session handle from list_sessions'),
         pattern: z.string().describe('JavaScript regular expression source, matched against each terminal line'),
@@ -210,14 +215,14 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     },
     async (args) => {
       try {
-        const re = new RegExp(args.pattern);
+        const pattern = args.pattern;
+        regex.validate(pattern);
         const timeoutMs = clamp(args.timeout_ms ?? 15000, 200, 600000);
         const findMatch = (s: Snap): { line: string; lines_from_end: number } | null => {
           const lines = s.text.split('\n');
-          for (let i = lines.length - 1; i >= 0; i--) {
-            if (re.test(lines[i])) return { line: lines[i], lines_from_end: lines.length - 1 - i };
-          }
-          return null;
+          const m = regex.findLast(pattern, lines);
+          if (m.index < 0 || m.line === null) return null;
+          return { line: m.line, lines_from_end: lines.length - 1 - m.index };
         };
         let last = await snap(args.session, true);
         const initial = findMatch(last);
