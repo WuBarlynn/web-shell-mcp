@@ -1,10 +1,10 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.3.0**（2026-12-23）
+- 版本：**v0.4.0**（2026-12-23）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.3.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.3.0)
-- 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `cf0361b`
-- 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准。
+- 发布：[v0.4.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.4.0)
+- 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
+- 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
 ## 1. 项目概览
 
@@ -39,23 +39,23 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.3.0.zip` | 35 KB | `45fc2bc196ed148951a73da8c4c2f2bbc2d65cb2651f942c85112fb9eb04943e` |
-| `web-shell-mcp-server-v0.3.0.zip` | 5.7 MB | `cb145d92846739a055d420919bb00075488bbce42148f553f4d91aec7fab3014` |
+| `web-shell-mcp-extension-v0.4.0.zip` | 39 KB | `c9dd939b519930c773ffb1ffe2cdb6370a33f033c5f2211e5b684fde3e7f1b9d` |
+| `web-shell-mcp-server-v0.4.0.zip` | 5.7 MB | `edfe164747d136b7b2396b7ec8cb29e6cd4deb59ea6465bd1a7e168c3809e3d9` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.3.0`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.4.0`。
 
 ### 2.2 验证结果
 
 | 套件 | 结果 | 覆盖 |
 | --- | --- | --- |
-| 单元测试（12 个文件） | **116 / 116 通过** | 标记解析、POSIX/PowerShell 包装、runner、会话、桥角色、配置、脱敏、正则预算、工具层 |
+| 单元测试（12 个文件） | **130 / 130 通过** | 标记解析、POSIX/PowerShell 包装、runner、会话、桥角色、桥写锁、配置、脱敏、正则预算、工具层 |
 | `smoke` | 通过 | 真实 bridge、MCP stdio、多客户端 proxy、owner 接管、工具数量 |
-| `e2e:page` | 通过 | 真实 xterm.js 6 页面：实例发现、完成标记、视口/历史/tail、重挂载、错误码 |
-| `e2e:canvas` | 通过 | Canvas2D 复刻页、hterm 影子 DOM、input-event 终端、模糊输入拒绝 |
+| `e2e:page` | 通过 | 真实 xterm.js 6 页面：实例发现、完成标记、视口/历史/tail、重挂载、同节点实例替换、单次派发、确认代次 |
+| `e2e:canvas` | 通过 | Canvas2D 复刻页、hterm 影子 DOM、input-event 终端、输入面板边界、F1/CRLF/取消、结构化动作、drawImage 偏移与尺寸重置 |
 | `e2e:grid` | 通过 | 手动绑定读取/输入、诱饵隔离、选择器唯一性、点选与 Esc |
-| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：授权、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除 |
+| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：授权、确认可写、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除、导航失效、SPA 路径变化 |
 
 完整命令：`npm test`（build + 单元 + smoke + 4 个浏览器套件）。
 
@@ -80,6 +80,10 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.2.13 | `e142ba5` | 绑定按精确文档路径匹配、点选全链路测试 |
 | v0.2.14 | `dab9a1c` | `send_input` 有序动作、`read_screen max_bytes`、弹窗诊断 |
 | v0.3.0 | `cf0361b` | 发布版本：版本统一、打包与 Release |
+| v0.3.1 | `5a6d3ac` | R01–R03：句柄身份代次、输入面板边界、单次派发 |
+| v0.3.2 | `3361bd7` | R04–R05：直接输入写锁、仅 read_screen 核实、Shell 确认门 |
+| v0.3.3 | `f41f96a` | R06–R11：tail 读取、预算收敛、F 键/CRLF/actions、raw 输出、撤权/SPA、桥隔离、干净构建 |
+| v0.4.0 | 本次发布 | 安全加固版本、CI 与发布产物 |
 
 ## 4. 开发内容
 
@@ -234,7 +238,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 
 ### 6.1 单元测试
 
-`node --test tests/unit/*.test.mjs`，共 **116** 个用例：
+`node --test tests/unit/*.test.mjs`，共 **130** 个用例：
 
 | 文件 | 覆盖重点 |
 | --- | --- |
@@ -274,7 +278,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 - `npm run package` 成功生成两个 ZIP 与 `SHA256SUMS.txt`。
 - 扩展 ZIP 仅 13 个文件：manifest、两个 HTML、5 个 dist 入口、3 个图标。
 - server ZIP 在隔离 `HOME` 下执行 `node dist/index.js`，成功监听桥并进入 MCP stdio。
-- `v0.3.0` tag 与 GitHub Release 已推送，3 个资产上传成功（extension、server、checksums）。
+- `v0.4.0` tag 与 GitHub Release 已推送，3 个资产上传成功（extension、server、checksums）。
 
 ### 6.5 复现命令
 
@@ -361,18 +365,38 @@ docs/                      交接书与本总结
 5. **协议增强**：结构化输出与 `outputSchema`、诊断工具/取消工具（需保持工具数量兼容策略）。
 6. **运维**：重连抖动、诊断包脱敏检查、发布回退流程与上一版本配对说明。
 
-## 10. 安装与使用
+## 10. v0.4.0 安全加固（R01–R11）
+
+针对 v0.3.0 复测报告逐项整改，先加可失败回归再修改，保持五个工具与按站点授权不变。
+
+| 编号 | 问题 | 实现与证据 |
+| --- | --- | --- |
+| R01 | 同一节点换实例后旧句柄仍能写新实例；新 Port 未就绪时旧请求被转发 | 句柄登记 `模式 + 实例对象 + 绑定选择器` 身份代次；实例替换/失去归属/模式变化/重新绑定都废弃旧 id（bounded tombstone 返回 `STALE_SESSION`）；快照与写入都重新核对登记身份，删除“读失败后换新实例重试”；后台 Port 增加 `ready` 门槛与严格 documentId 匹配，新 Port 到达即拒绝旧文档请求，hello 换文档时清理 pending。测试：xterm-e2e R01 同节点 A→B、F2 重挂载；ext-e2e 导航后旧句柄失效并签发新句柄 |
+| R02 | hterm/Canvas 可能选中终端面板外的唯一输入框 | `findPanelRoot` 只向上 4 层，遇到 body/html 或含其它终端根的分屏容器立即停止；候选必须是终端类 IME 输入（cursorInput/ime/隐藏 textarea），可见搜索框、密码、禁用、只读、aria-hidden 全部拒绝；`x-screen` 只有自身可聚焦时才作为键盘目标。测试：canvas-e2e 面板外唯一输入、兄弟分屏、仅搜索框三组，非目标 focus/keydown/input/value 均为 0 |
+| R03 | 实例通道抛错后还会走第二个 Writer，导致二次派发 | 预检后一次性选择通道；`coreService.triggerDataEvent` 或 `input` 调用后抛错直接返回 `DELIVERY_UNKNOWN`，不再回退；只读、无输入目标等派发前错误保留 `READ_ONLY`/`INPUT_AMBIGUOUS`；runner 对预派发错误返回 `not_sent` 和原错误码。测试：xterm-e2e 写后抛错仅一次调用、只读零调用；runner 预派发/未知错误分类 |
+| R04 | 直接输入之间无互斥；wait_for/普通快照会解除待核实 | `send_input` 与 `run_command` 共用 owner 终端写锁，直接输入失败（非预派发错误）进入 uncertain；`requestSession` 新增 `verify`，只有显式 `read_screen` 清除 uncertain，`wait_for`/诊断/重列举不清除；代理 `requestSession` 只允许 snapshot/list，写必须走 `runCommand`/`sendInput`；浏览器断线清理锁、uncertain 与确认记录。测试：bridge-writes 的 input/input、command/input、input/command、等待不解锁、verify 解锁、代理原始写拒绝 |
+| R05 | 未知屏幕仍发送默认 POSIX 包装；profile 参数被当作执行许可 | 页面按句柄维护人工确认状态，`list_sessions` 输出 `confirmed=true/false`，弹窗终端行提供「确认可写」；bridge 只在目标确认后允许 `run_command`，否则 `SHELL_UNCONFIRMED`；确认绑定完整目标（文档 + 终端代次），导航、实例替换、重新绑定均不继承；`send_input` 保持交互可用。测试：page-hook 确认代次与实例替换不继承；bridge 未确认拒绝、浏览器 confirm 消息接受；ext-e2e 三种适配器先确认再执行 |
+| R06 | 用户向上滚屏会推迟完成判定；截止后额外 4 秒补读 | runner 预检读 viewport，发送后统一读 `tail`；历史补读仅在剩余预算内且带 `view=history`；每跳超时取自身上限与剩余预算较小值；预算耗尽不再启动补读，写入不截断半行。测试：runner 视图序列、耗尽预算不补读、滚屏完成由 tail 捕获 |
+| R07 | F1–F12 被拆成 Escape 序列；CRLF 变两个 Enter；keypress 取消仍插字；actions 边界丢失 | ESC 序列表补齐 F1–F12；单 CRLF 合并为一个 Enter，CRCR/LFLF 保留两个；keydown/keypress 被取消后不再写 value/input；新增 `actions` 结构化协议（server → bridge → page hook），文本与命名键分别处理，未知键在任何派发前拒绝；实例通道用命名键字节，事件通道用真实 key/code/keyCode。测试：canvas-e2e F1、CRLF、取消、结构化动作、文本 ESC 不被误解析；ext-e2e actions 走实例通道 |
+| R08 | 输出尾部空白被无条件删除；read_screen 截断原因不公开 | `run_command` 新增 `output_mode=normalized|raw`，raw 只去掉包装器分隔换行，结果带 `output_mode`；`read_screen` 公开 `truncated_reason`，区分 `HISTORY_LIMIT`/`WRAP_LOOKBACK`/`MAX_LINES`/`MAX_BYTES`。测试：marker、runner、tools 三层 |
+| R09 | 撤销一个站点会 revoke 所有 frame；SPA 路径变化后旧绑定仍可用 | 撤权后按剩余权限重算每个 frame，只 revoke 失去权限的 frame 并拒绝其 pending；content 每秒检测 `location.href` 变化并重新 hello；手动绑定在页面内核对实时路径 `pathPrefix`，SPA 路由变化立即失效。测试：ext-e2e 绑定页 pushState 后旧句柄 STALE、移动后的路径不再列出 |
+| R10 | 别的 socket 可代答 pending；无在途上限；列表空与部分超时不分；Canvas 三参数偏移/尺寸重置 | bridge 响应校验来源 socket，单 socket/全局在途请求设上限；列表返回 `partial`，`list_sessions` 输出 partial 警告；Canvas 三参数 `drawImage(image,dx,dy)` 保留偏移，画布尺寸变化清空旧文本模型。测试：bridge-writes 跨 socket 伪造响应被忽略、partial 标记；canvas-e2e C12 偏移与 resize |
+| R11 | dist 残留无源码的 `regex-worker.js`；发布缺少校验 | server 构建前清空 `dist`；`package.mjs` 校验扩展 dist 恰好 5 个入口、server dist 不存在无 `.ts` 来源的 `.js`；新增 GitHub Actions CI：干净构建、单元测试、smoke、打包、ZIP 内容与 SHA256 校验 |
+
+仍未覆盖：真实 ttyd/GoTTY/商业堡垒机、真实 PowerShell 5.1/7 页面、8 小时稳定性与双浏览器压力。按报告要求保持 U，不把模拟页或本地复刻计作厂商实测。
+
+## 11. 安装与使用
 
 扩展：
 
-1. 下载 `web-shell-mcp-extension-v0.3.0.zip` 并解压。
+1. 下载 `web-shell-mcp-extension-v0.4.0.zip` 并解压。
 2. Chrome/Edge ≥ 120 打开 `chrome://extensions`，开启开发者模式，加载已解压的扩展。
 3. 打开目标终端页 → 弹窗「授权本站点」→ 刷新页面。
 
 server：
 
-1. 下载 `web-shell-mcp-server-v0.3.0.zip` 并解压。
-2. `node web-shell-mcp-server-v0.3.0/dist/index.js`（Node.js ≥ 20）。
+1. 下载 `web-shell-mcp-server-v0.4.0.zip` 并解压。
+2. `node web-shell-mcp-server-v0.4.0/dist/index.js`（Node.js ≥ 20）。
 3. 首次运行生成 `~/.web-shell-mcp/config.json`，把 port/token 填入扩展弹窗设置。
 
 MCP 客户端配置示例：
@@ -382,7 +406,7 @@ MCP 客户端配置示例：
   "mcpServers": {
     "web-shell": {
       "command": "node",
-      "args": ["/解压目录/web-shell-mcp-server-v0.3.0/dist/index.js"]
+      "args": ["/解压目录/web-shell-mcp-server-v0.4.0/dist/index.js"]
     }
   }
 }
@@ -391,6 +415,10 @@ MCP 客户端配置示例：
 ## 附录：提交清单（本轮开发）
 
 ```text
+v0.4.0 release: security hardening (R01–R11)
+f41f96a fix: tail-first reads, key/CRLF semantics, raw output, selective revocation, clean packaging (R06-R11, v0.3.3)
+3361bd7 fix: lease direct input, require explicit shell confirmation (R04-R05, v0.3.2)
+5a6d3ac fix: retire replaced terminal handles, constrain input panels, single dispatch (R01-R03, v0.3.1)
 cf0361b release: v0.3.0
 dab9a1c feat: ordered send_input actions, read_screen max_bytes, popup diagnostics (v0.2.14)
 e142ba5 fix: match manual bindings by exact document path, test pick flow (v0.2.13)
