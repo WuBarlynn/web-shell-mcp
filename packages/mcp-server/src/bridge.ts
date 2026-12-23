@@ -19,6 +19,8 @@ export interface SessionInfo {
   rows: number;
   mode: string;
   altScreen: boolean;
+  /** normal | alternate for xterm instances; unknown when the renderer cannot tell. */
+  screen: string;
   visible: boolean;
   browser: number;
   warnings: string[];
@@ -472,6 +474,7 @@ export class Bridge {
                 rows: Number(s.rows) || 0,
                 mode: String(s.mode || ''),
                 altScreen: !!s.altScreen,
+                screen: String(s.screen || 'unknown'),
                 visible: !!s.visible,
                 browser: clientId,
                 warnings: proto < 2 ? ['EXTENSION_OUTDATED'] : [],

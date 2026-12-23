@@ -16,6 +16,8 @@ export interface RunnerSnapshot {
   cols?: number;
   rows?: number;
   altScreen?: boolean;
+  /** normal | alternate | unknown (unknown must not be treated as normal) */
+  screen?: string;
   cursor?: { x: number; y: number } | null;
 }
 
@@ -123,7 +125,7 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   } catch (e) {
     return { ...result, error_code: 'SNAPSHOT_FAILED', message: errText(e) };
   }
-  if (pre.altScreen) return { ...result, error_code: 'ALT_SCREEN', message: PRE_ALT_SCREEN };
+  if (pre.altScreen || pre.screen === 'alternate') return { ...result, error_code: 'ALT_SCREEN', message: PRE_ALT_SCREEN };
   if (remaining() <= 0) {
     return {
       ...result,

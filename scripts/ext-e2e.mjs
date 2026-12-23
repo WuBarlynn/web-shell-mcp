@@ -473,7 +473,11 @@ try {
   assert(cWait.matched === true && cWait.line === 'typed-canvas', 'canvas: wait_for sees typed output', cWait);
 
   const cScreen = await run('read_screen', { session: csid });
-  assert(cScreen.includes('mode=canvas') && cScreen.includes('alt_screen=false') && cScreen.includes('[root@bastion ~]#'), 'canvas: read_screen returns reconstructed screen text', cScreen);
+  assert(
+    cScreen.includes('mode=canvas') && cScreen.includes('screen=unknown') && cScreen.includes('alt_screen=false') && cScreen.includes('[root@bastion ~]#'),
+    'canvas: read_screen reports unknown screen state honestly',
+    cScreen
+  );
 
   // ---------- extension popup (toolbar action) ----------
   const att2 = await cdpSend('Target.attachToTarget', { targetId: xtermTarget.targetId, flatten: true });

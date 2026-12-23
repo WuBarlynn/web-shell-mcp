@@ -22,6 +22,7 @@ interface Snap {
   cols: number;
   rows: number;
   altScreen: boolean;
+  screen?: string;
   cursor?: { x: number; y: number } | null;
   /** Physical rows plus known soft-wrap flags (newer page hooks). */
   lines?: PhysicalLine[];
@@ -104,7 +105,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         }
         const lines = sessions.map(
           (s) =>
-            `${s.session}\n  title: ${s.title || '(none)'}\n  url: ${s.url}\n  ${s.cols}x${s.rows}  mode=${s.mode}  alt_screen=${s.altScreen}${s.visible ? '' : '  (hidden/zero-size)'}${s.warnings?.length ? `\n  warnings: ${s.warnings.join(', ')}` : ''}`
+            `${s.session}\n  title: ${s.title || '(none)'}\n  url: ${s.url}\n  ${s.cols}x${s.rows}  mode=${s.mode}  screen=${s.screen}  alt_screen=${s.altScreen}${s.visible ? '' : '  (hidden/zero-size)'}${s.warnings?.length ? `\n  warnings: ${s.warnings.join(', ')}` : ''}`
         );
         return text(`${sessions.length} terminal(s):\n\n${lines.join('\n')}\n\nUse read_screen / run_command / send_input / wait_for with one of these session ids.`);
       } catch (e: any) {
@@ -128,7 +129,8 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
       try {
         const s = await snap(args.session, !!args.scrollback);
         const cursor = s.cursor ? `${s.cursor.y + 1},${s.cursor.x + 1}` : 'n/a';
-        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} alt_screen=${s.altScreen} cursor=${cursor}${s.truncated ? ' truncated=true' : ''}`;
+        const screen = s.screen || (s.altScreen ? 'alternate' : 'unknown');
+        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${s.truncated ? ' truncated=true' : ''}`;
         return text(`${meta}\n---\n${s.text}`);
       } catch (e: any) {
         return text(String(e?.message || e), true);

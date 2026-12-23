@@ -133,6 +133,7 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
               rows: t.rows,
               mode: t.mode,
               altScreen: !!t.altScreen,
+              screen: String(t.screen || 'unknown'),
               visible: !!t.visible,
             }));
           } catch {

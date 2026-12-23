@@ -554,6 +554,7 @@
       cols: g.cols,
       rows: g.rows,
       altScreen: false,
+      screen: 'unknown',
       cursor: null,
       bufferLines: g.rows,
       truncated: false,
@@ -802,6 +803,7 @@
       cols,
       rows: rows.length,
       altScreen: false,
+      screen: 'unknown',
       cursor: null,
       bufferLines: rows.length,
       truncated: false,
@@ -841,12 +843,14 @@
         info.rows = term.rows;
         info.mode = 'instance';
         info.altScreen = alt;
+        info.screen = alt ? 'alternate' : 'normal';
       } else {
         const rows = domRows(el);
         info.cols = 0;
         info.rows = rows.length;
         info.mode = 'dom';
         info.altScreen = false;
+        info.screen = 'unknown';
       }
       terms.push(info);
     }
@@ -864,6 +868,7 @@
         rows: g.rows,
         mode: 'canvas',
         altScreen: false,
+        screen: 'unknown',
       });
     }
     for (const screen of htermScreens()) {
@@ -880,6 +885,7 @@
         rows: rows.length,
         mode: 'hterm',
         altScreen: false,
+        screen: 'unknown',
       });
     }
     for (const [id, el] of idToEl) {
@@ -979,6 +985,7 @@
       cols: term.cols,
       rows: term.rows,
       altScreen: buf.type === 'alternate',
+      screen: buf.type === 'alternate' ? 'alternate' : 'normal',
       cursor,
       bufferLines: total,
       viewportY,
@@ -1004,6 +1011,7 @@
       cols: 0,
       rows: rows.length,
       altScreen: false,
+      screen: 'unknown',
       cursor: null,
       bufferLines: rows.length,
       truncated: false,

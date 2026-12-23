@@ -176,7 +176,9 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     term2.write('\x1b[?1049h');
     await settle(term2); await sleep(120);
     r = await rpc('list');
-    log('D1 alt_screen reported', r.result.terminals.some((t) => t.cols === 40 && t.altScreen === true), r.result.terminals);
+    log('D1 alt_screen reported', r.result.terminals.some((t) => t.cols === 40 && t.altScreen === true && t.screen === 'alternate'), r.result.terminals);
+    r = await rpc('snapshot', { id: r.result.terminals.find((t) => t.cols === 40).id, scrollback: false });
+    log('D2 snapshot reports screen=alternate', r.ok && r.result.screen === 'alternate', r.result);
 
     // Phase E: bad terminal id errors cleanly, unknown method errors cleanly
     r = await rpc('snapshot', { id: 't999', scrollback: false });
