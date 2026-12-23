@@ -255,6 +255,11 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     const listSwap = async () => (await rpc('list')).result.terminals.find((x) => x.cols === 40 && x.rows === 5);
     const swap1 = await listSwap();
     const oldSwapId = swap1 && swap1.id;
+    // A pure layout change must not rotate the handle.
+    swapHost.style.width = '320px';
+    swapHost.style.height = '90px';
+    const resizedList = await listSwap();
+    log('R01 layout-only resize keeps the handle', !!resizedList && resizedList.id === oldSwapId, { oldSwapId, resizedList });
     const confirmOld = await rpc('confirm', { id: oldSwapId });
     const swap1b = await listSwap();
     log(

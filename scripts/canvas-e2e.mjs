@@ -737,6 +737,14 @@ function parseWrapper(cmd) {
       { keydowns: keyEvents.keydowns, inputs: keyEvents.inputs }
     );
     log('R07 a single CRLF produces one Enter', enterCount === 1, keyEvents.keydowns);
+    const fKeys = [];
+    for (let n = 1; n <= 12; n++) {
+      const before = keyEvents.keydowns.length;
+      const rr = await rpc('actions', { id: keyId, actions: [{ type: 'key', key: 'f' + n }] });
+      const hit = keyEvents.keydowns.slice(before).find((k) => k.key === 'F' + n);
+      fKeys.push(rr.ok === true && !!hit && hit.keyCode === 111 + n);
+    }
+    log('R07 F1-F12 are delivered as named keys', fKeys.every(Boolean), fKeys);
     keyInput.value = '';
     const inputsBefore = keyEvents.inputs.length;
     await rpc('input', { id: keyId, data: 'xy' });
