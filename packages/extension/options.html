@@ -21,6 +21,10 @@
       After the MCP server has run once, its config is at <code>~/.web-shell-mcp/config.json</code>.
       Paste <code>port</code> and <code>token</code> below so this extension can connect to <code>ws://127.0.0.1:&lt;port&gt;</code>.
     </p>
+    <p class="hint">
+      Site access is opt-in: open the target terminal page, click the toolbar icon, and use
+      “授权本站点” in the popup. Unauthorized sites are never injected or scanned.
+    </p>
     <label for="port">Bridge port</label>
     <input id="port" type="number" min="1" max="65535" placeholder="47653" />
     <label for="token">Token</label>

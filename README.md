@@ -31,6 +31,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
 - **多客户端**：同一端口只有一个 server 进程当 owner；其它 MCP 客户端再拉起 server 时自动以 proxy 身份接入同一个 bridge（工具照常可用），owner 退出后 proxy 会自动接管端口，浏览器无缝重连。
 - **会话句柄与独占写入**：`list_sessions` 返回不透明句柄（`s_...`），由 owner 映射到 `浏览器连接 + tab + frame + documentId + 终端实例`；同一终端重复列举得到同一句柄，导航/重载/终端重建后旧句柄返回 `STALE_SESSION`。`run_command` 只在 owner 进程执行，同一终端同一时刻只有一个写者：其它进程/客户端得到 `SESSION_BUSY`。超时或送达未知的运行进入待核实状态，下一次写入要求先 `read_screen`（Ctrl+C 仍放行），避免在未确认的终端上继续叠加命令。
+- **站点授权（可选权限）**：manifest 不再静态注入任何脚本，也不申请全站 host 权限。用户打开目标终端页 → 点击扩展图标 → 「授权本站点」（`optional_host_permissions` + `chrome.permissions.request`），后台才为该来源动态注册 page-hook/content 两段脚本。未授权站点无注入、无扫描、无 Canvas 补丁；撤销授权后已注入页面立即断开端口（需刷新才彻底移除已执行的补丁）。
 - **协议协商**：扩展与 server 的 `hello/welcome` 交换 `proto` 与 `features`。旧扩展（proto 1）仍可读屏和运行命令（回落到 3 段内部 key、无 `lines` 元数据），但 `list_sessions` 会标注 `warnings: EXTENSION_OUTDATED`；server 与扩展请成对升级。
 - **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
 - **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
@@ -73,7 +74,9 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 - `SHA256SUMS.txt`：两个包的校验和。
 
-配对：客户端启动一次 server 后生成 `~/.web-shell-mcp/config.json`（含 `port`、`token`）；点击扩展图标，在弹出的窗口「设置」区填入 `port` 和 `token` 保存，状态点变绿（`已连接 127.0.0.1:<port>`）即成功。之后打开任意堡垒机终端标签页，让 AI 调 `list_sessions`。
+配对：客户端启动一次 server 后生成 `~/.web-shell-mcp/config.json`（含 `port`、`token`）；点击扩展图标，在弹出的窗口「设置」区填入 `port` 和 `token` 保存，状态点变绿（`已连接 127.0.0.1:<port>`）即成功。
+
+**站点授权（必须）**：打开要操作的堡垒机/终端标签页 → 点击扩展图标 → 在「站点授权」里点 **授权本站点** → 按提示刷新页面。未授权的网站不会注入任何脚本，`list_sessions` 也看不到那里的终端。之后让 AI 调 `list_sessions`。
 
 ### 源码构建（开发）
 
@@ -98,7 +101,8 @@ npm run build
 
 3. 客户端启动一次 server 后，`~/.web-shell-mcp/config.json` 会生成（含 `port`、`token`）。
 4. 点击工具栏扩展图标，在弹窗「设置」里（或选项页）粘贴 `port` 和 `token` 保存，状态点变绿即配对成功。
-5. 打开任意堡垒机终端标签页，让 AI 调 `list_sessions`。
+5. 打开堡垒机终端页 → 点击扩展图标 → 「授权本站点」→ 刷新页面。
+6. 让 AI 调 `list_sessions`。
 
 打包发布产物：`npm run package`（输出到 `dist-release/`）。
 
@@ -151,6 +155,7 @@ npm run build
 - xterm DOM 兜底模式没有光标、没有 scrollback；后台标签页里 xterm DOM 渲染器可能不刷新导致抓屏滞后——实例模式不受影响。
 - MV3 service worker 靠 WebSocket 心跳 + 重连保活，server 未启动时扩展每 2 秒重试。
 - 修改 `packages/extension` 代码后需 `npm run build` 并在 `chrome://extensions` 里点重新加载（`manifest.json` 需要 Chrome/Edge ≥ 120）。
+- 站点授权在页面加载时生效：先授权再打开/刷新目标页；如果先打开了页面才授权，需要刷新一次才能发现终端。撤销授权后建议刷新页面以移除已执行的 Canvas 补丁。
 
 ## 安全
 
@@ -158,7 +163,7 @@ npm run build
 - 配置只在**文件不存在**时生成；文件损坏、JSON 非法或字段无效会直接报错退出，不会静默重建 token 让你重配对。首次创建使用独占写，多个 server 同时启动不会互相覆盖。
 - `list_sessions` 默认只返回来源信息：URL 去掉查询串、片段和用户信息（保留 scheme/host/port/path），标题折叠空白并限长。
 - 输入绑定只在终端自身面板内寻找唯一的隐藏输入框；出现多个无法区分的候选时返回 `INPUT_AMBIGUOUS` 并拒绝发送，绝不回退到整页搜索框/登录框。
-- 扩展权限：`host_permissions: <all_urls>`（为了覆盖任意堡垒机域名）；如只需固定几台，把 `manifest.json` 里的 `matches`/`host_permissions` 收窄到对应域名即可。
+- 扩展默认不申请任何站点权限（`optional_host_permissions: <all_urls>`），由用户在弹窗逐站点授权；撤销授权后已打开页面上的已执行补丁要刷新才会消失，但数据通道会立即断开。如只使用固定几台堡垒机，也可以在 `manifest.json` 里把 `optional_host_permissions` 收窄到对应域名。
 - 建议客户端侧按需确认高危命令；所有经桥的命令天然出现在终端回显里，便于审计。
 
 ## 测试

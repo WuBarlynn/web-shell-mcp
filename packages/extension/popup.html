@@ -46,6 +46,9 @@
       .row { display: flex; align-items: center; gap: 9px; margin-top: 10px; }
       button.primary { padding: 5px 14px; border: 1px solid #2ea043; border-radius: 6px; background: #238636; color: #fff; font: 600 12px/1.4 inherit; cursor: pointer; }
       button.primary:hover { background: #2ea043; }
+      button.secondary { padding: 5px 12px; border: 1px solid #30363d; border-radius: 6px; background: #21262d; color: #c9d1d9; font: 600 12px/1.4 inherit; cursor: pointer; }
+      button.secondary:hover { border-color: #8b949e; }
+      button:disabled { opacity: 0.5; cursor: default; }
       #msg { color: #3fb950; font-size: 11px; }
       .foot { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px 11px; color: #6e7681; font-size: 11px; }
     </style>
@@ -67,6 +70,17 @@
       <div id="page-title" class="page-title">…</div>
       <div id="page-url" class="page-url"></div>
       <div id="stats" class="stats"></div>
+    </div>
+
+    <div class="section">
+      <div class="sec-head"><span class="sec-title">站点授权</span></div>
+      <div id="site" class="page-url">…</div>
+      <div id="site-state" class="stats">检查中…</div>
+      <div class="row">
+        <button id="grant" class="primary">授权本站点</button>
+        <button id="revoke" class="secondary">撤销</button>
+      </div>
+      <div class="stats">未授权站点不会注入任何脚本。授权后请刷新页面。</div>
     </div>
 
     <div class="section">

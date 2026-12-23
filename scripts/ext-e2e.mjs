@@ -18,6 +18,19 @@ const chrome = process.env.CHROME || '/Applications/Google Chrome.app/Contents/M
 const extDir = path.join(root, 'packages/extension');
 const serverEntry = path.join(root, 'packages/mcp-server/dist/index.js');
 
+// Chrome's optional-permission bubble cannot be answered in headless mode, so
+// this E2E loads a copy of the extension whose manifest pre-grants the test
+// origin. The shipped manifest keeps optional_host_permissions with no static
+// content scripts; tests/unit/manifest.test.mjs guards that posture.
+const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsm-extcopy-'));
+fs.cpSync(extDir, testExtDir, { recursive: true });
+{
+  const mf = JSON.parse(fs.readFileSync(path.join(testExtDir, 'manifest.json'), 'utf8'));
+  delete mf.optional_host_permissions;
+  mf.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(path.join(testExtDir, 'manifest.json'), JSON.stringify(mf, null, 2) + '\n');
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function assert(cond, msg, detail) {
   if (!cond) throw new Error('ASSERT FAILED: ' + msg + (detail !== undefined ? ' :: ' + JSON.stringify(detail).slice(0, 600) : ''));
@@ -339,12 +352,12 @@ try {
       cdp.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
 
-  const extId = (await cdpSend('Extensions.loadUnpacked', { path: fs.realpathSync(extDir) })).id;
+  const extId = (await cdpSend('Extensions.loadUnpacked', { path: fs.realpathSync(testExtDir) })).id;
   assert(typeof extId === 'string' && extId.length === 32, 'extension loaded via CDP Extensions.loadUnpacked (' + String(extId).slice(0, 8) + '…)');
   const opt = await cdpSend('Target.createTarget', { url: `chrome-extension://${extId}/options.html` });
   const att = await cdpSend('Target.attachToTarget', { targetId: opt.targetId, flatten: true });
-  const evalOpt = async (expression) => {
-    const r = await cdpSend('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, att.sessionId);
+  const evalOpt = async (expression, userGesture = false) => {
+    const r = await cdpSend('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture }, att.sessionId);
     if (r.exceptionDetails) throw new Error('options eval failed: ' + JSON.stringify(r.exceptionDetails).slice(0, 400));
     return r.result && r.result.value;
   };
@@ -499,6 +512,7 @@ try {
   assert(/instance/.test(popupText) && /80×24/.test(popupText) && /Bastion E2E Terminal/.test(popupText), 'popup lists xterm terminal (mode/dims/title)', popupText.slice(0, 700));
   assert(/canvas/.test(popupText) && /Bastion E2E Canvas Terminal/.test(popupText), 'popup lists canvas terminal', popupText.slice(0, 700));
   assert(/当前页面/.test(popupText) && /探测到的终端/.test(popupText) && /设置/.test(popupText), 'popup shows page info, terminals section and settings', popupText.slice(0, 300));
+  assert(/站点授权/.test(popupText) && /授权本站点/.test(popupText), 'popup shows the site authorization section', popupText.slice(0, 300));
   const prefill = await evalPopup(
     `(() => { const p = document.getElementById('port'); const t = document.getElementById('token'); return { port: p && p.value, tokenLen: t && t.value ? t.value.length : 0 }; })()`
   );
@@ -530,7 +544,7 @@ try {
   } catch {}
   server.close();
   await sleep(300);
-  for (const dir of [profile, tmpHome]) {
+  for (const dir of [profile, tmpHome, testExtDir]) {
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     } catch {}

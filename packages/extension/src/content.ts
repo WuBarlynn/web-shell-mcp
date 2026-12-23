@@ -10,6 +10,7 @@
   let port: chrome.runtime.Port | null = null;
   let announced = 0;
   let retryMs = 250;
+  let revoked = false;
   // Identifies this document instance. A reload/navigation produces a new id,
   // so handles issued for the previous document can be invalidated.
   const documentId =
@@ -30,6 +31,7 @@
   });
 
   function callMain(method: string, params: any, timeoutMs: number): Promise<any> {
+    if (revoked) return Promise.reject(new Error('this site is no longer authorized'));
     return new Promise((resolve, reject) => {
       const id = seq++;
       const timer = window.setTimeout(() => {
@@ -49,12 +51,14 @@
   }
 
   function scheduleReconnect(): void {
+    if (revoked) return;
     const delay = retryMs;
     retryMs = Math.min(retryMs * 2, 5000);
     window.setTimeout(connect, delay);
   }
 
   function connect(): void {
+    if (revoked) return;
     let p: chrome.runtime.Port;
     try {
       p = chrome.runtime.connect({ name: 'wsm-frame' });
@@ -65,6 +69,13 @@
     port = p;
     retryMs = 250;
     p.onMessage.addListener((msg: any) => {
+      if (msg?.type === 'revoke') {
+        revoked = true;
+        try {
+          p.disconnect();
+        } catch {}
+        return;
+      }
       if (!msg || msg.type !== 'req') return;
       const timeout = msg.method === 'snapshot' ? 2000 : 8000;
       callMain(String(msg.method), msg.params || {}, timeout).then(

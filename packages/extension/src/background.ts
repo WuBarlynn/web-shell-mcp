@@ -33,6 +33,56 @@ function loadCfg(): Promise<void> {
   });
 }
 
+// Content scripts are only injected into origins the user explicitly approved
+// (optional_host_permissions + chrome.permissions.request in the popup). Nothing
+// is statically registered, so unauthorized sites get no hook, no scanning and
+// no Canvas patches.
+const SCRIPT_IDS = ['wsm-page-hook', 'wsm-content'];
+
+async function syncScripts(): Promise<void> {
+  try {
+    const perms = await chrome.permissions.getAll();
+    const origins = (perms.origins || []).filter((o) => /^https?:\/\//.test(o));
+    const registered = await chrome.scripting.getRegisteredContentScripts();
+    const ids = registered.map((s) => s.id).filter((id) => SCRIPT_IDS.includes(id));
+    if (ids.length) await chrome.scripting.unregisterContentScripts({ ids });
+    if (!origins.length) return;
+    await chrome.scripting.registerContentScripts([
+      {
+        id: 'wsm-page-hook',
+        matches: origins,
+        js: ['dist/page-hook.js'],
+        runAt: 'document_start',
+        allFrames: true,
+        matchOriginAsFallback: true,
+        world: 'MAIN',
+        persistAcrossSessions: true,
+      },
+      {
+        id: 'wsm-content',
+        matches: origins,
+        js: ['dist/content.js'],
+        runAt: 'document_start',
+        allFrames: true,
+        matchOriginAsFallback: true,
+        persistAcrossSessions: true,
+      },
+    ]);
+  } catch (e) {
+    console.warn('[web-shell-mcp] could not sync content scripts:', e);
+  }
+}
+
+function revokeExistingFrames(): void {
+  // Already-injected scripts cannot be unpatched; close their port so no reads
+  // or writes can reach the extension until the page is reloaded.
+  for (const fc of frames.values()) {
+    try {
+      fc.port.postMessage({ type: 'revoke' });
+    } catch {}
+  }
+}
+
 function frameRpc(fc: FrameConn, method: string, params: any, timeoutMs: number): Promise<any> {
   return new Promise((resolve, reject) => {
     const id = ++frameSeq;
@@ -271,6 +321,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+chrome.permissions.onAdded.addListener(() => {
+  void syncScripts();
+});
+chrome.permissions.onRemoved.addListener(() => {
+  revokeExistingFrames();
+  void syncScripts();
+});
+chrome.runtime.onInstalled.addListener(() => {
+  void syncScripts();
+});
+chrome.runtime.onStartup.addListener(() => {
+  void syncScripts();
+});
+
 // MV3 keepalive: WS traffic extends the service-worker lifetime on Chrome 116+;
 // the getPlatformInfo call is a cheap nudge for older builds.
 setInterval(() => {
@@ -285,4 +349,5 @@ setInterval(() => {
 }, PING_MS);
 
 void loadCfg().then(() => connect());
+void syncScripts();
 })();
