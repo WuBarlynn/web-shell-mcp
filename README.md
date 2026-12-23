@@ -111,7 +111,7 @@ npm run build
 | 工具 | 作用 |
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
-| `read_screen` | 读屏（默认可见区，`scrollback=true` 含历史）；返回光标、`alt_screen` 等元信息 |
+| `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` 只保留最后 N 行）；返回光标、`alt_screen` 等元信息 |
 | `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`） |
@@ -148,7 +148,7 @@ npm run build
 - 命令默认超时**不再自动发 Ctrl+C**（`on_timeout="report"`），因为盲目中断可能打断别人的操作或留下半执行状态；需要中断时显式传 `on_timeout="interrupt"`。
 - 单条命令解码后上限 48 KiB（编码后的发送行上限 70 KiB），超出直接返回 `COMMAND_TOO_LONG`，不会写入终端。
 - canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；软折行不可知，输出里的行边界按物理行保留。滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。
-- xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。
+- xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，`view="tail"` 改从缓冲区末尾（`baseY`）读，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。`view` 与 `scrollback` 取值冲突时直接报错，不会猜测。
 - 会话句柄与浏览器文档绑定：页面刷新、iframe 重建、终端重新挂载都会让旧句柄失效；server 与扩展的协议版本需成对升级（旧扩展仍可工作，但会标注 `EXTENSION_OUTDATED`）。
 - 同一终端同一时刻只允许一个写入者（由 owner 进程裁决，跨 MCP 客户端生效）；运行结束后若结果未确认，需先读屏再继续写入。
 - `wait_for` 的正则在一个带超时预算的隔离上下文中执行（默认 1.5s）：非法模式返回 `PATTERN_INVALID`，灾难性回溯返回 `PATTERN_BUDGET_EXCEEDED`，不会卡死 MCP server；优先用字面量或简单模式。

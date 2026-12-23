@@ -114,14 +114,17 @@ import { syntheticKeyInput } from './input/synthetic';
   // Reads only the rows that are actually needed:
   //  - viewport: from buffer.viewportY for terminal.rows rows (plus a bounded
   //    lookback when the first visible row is the tail of a wrapped line);
+  //  - tail: the last terminal.rows rows of the buffer (baseY), regardless of
+  //    where the user scrolled;
   //  - history: a bounded tail window instead of the whole scrollback.
-  function instanceSnapshot(term: XtermLike, includeScrollback: boolean) {
+  function instanceSnapshot(term: XtermLike, includeScrollback: boolean, tail: boolean) {
     const buf = term.buffer!.active!;
     const total = buf.length;
     const rows = Math.max(1, term.rows);
     const anyBuf = buf as any;
     const baseY = typeof anyBuf.baseY === 'number' ? anyBuf.baseY : Math.max(0, total - rows);
     const viewportY = typeof anyBuf.viewportY === 'number' ? anyBuf.viewportY : baseY;
+    const viewTop = tail ? baseY : viewportY;
 
     let start: number;
     let end: number;
@@ -135,7 +138,7 @@ import { syntheticKeyInput } from './input/synthetic';
         truncatedReason = 'HISTORY_LIMIT';
       }
     } else {
-      start = Math.min(Math.max(0, viewportY), total);
+      start = Math.min(Math.max(0, viewTop), total);
       end = Math.min(total, start + rows);
       let back = 0;
       let probe = start;
@@ -156,10 +159,10 @@ import { syntheticKeyInput } from './input/synthetic';
     const logical = mergeLogicalRows(physical);
     while (logical.length && !logical[logical.length - 1].trim()) logical.pop();
 
-    // cursorY is relative to baseY, so convert it into viewport coordinates and
+    // cursorY is relative to baseY, so convert it into view coordinates and
     // report null when the cursor is outside the visible area.
     const cursorAbs = baseY + (typeof anyBuf.cursorY === 'number' ? anyBuf.cursorY : 0);
-    const cursorRow = cursorAbs - viewportY;
+    const cursorRow = cursorAbs - viewTop;
     const cursor = cursorRow >= 0 && cursorRow < rows ? { x: buf.cursorX, y: cursorRow } : null;
 
     return {
@@ -181,8 +184,8 @@ import { syntheticKeyInput } from './input/synthetic';
     };
   }
 
-  function snapshotOnce(el: HTMLElement, term: XtermLike | null, includeScrollback: boolean) {
-    if (term) return instanceSnapshot(term, includeScrollback);
+  function snapshotOnce(el: HTMLElement, term: XtermLike | null, includeScrollback: boolean, tail: boolean) {
+    if (term) return instanceSnapshot(term, includeScrollback, tail);
     const rows = domRows(el);
     if (!rows.length) throw new Error('no xterm instance found and no readable DOM rows (canvas-only renderer?)');
     const lines = rows.slice();
@@ -210,15 +213,20 @@ import { syntheticKeyInput } from './input/synthetic';
     const cm = canvasModels.get(el as HTMLCanvasElement);
     if (cm) return canvasSnapshot(cm);
     if (el.tagName === 'X-SCREEN') return htermSnapshot(el);
-    const includeScrollback = params.scrollback !== false;
+    // `view` (newer callers) wins over the legacy `scrollback` boolean; tail
+    // reads the end of the buffer even when the user scrolled up.
+    const view: 'viewport' | 'tail' | 'history' | undefined =
+      params.view === 'tail' ? 'tail' : params.view === 'history' ? 'history' : params.view === 'viewport' ? 'viewport' : undefined;
+    const includeScrollback = view ? view === 'history' : params.scrollback !== false;
+    const tail = view === 'tail';
     const term = resolveTerminal(el);
     try {
-      return snapshotOnce(el, term, includeScrollback);
+      return snapshotOnce(el, term, includeScrollback, tail);
     } catch (e) {
       // Instance may have been disposed and recreated; retry once with a fresh lookup.
       const again = refreshTerminal(el);
       if (again === term) throw e;
-      return snapshotOnce(el, again, includeScrollback);
+      return snapshotOnce(el, again, includeScrollback, tail);
     }
   }
 

@@ -77,8 +77,17 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
   // pathological pattern cannot block the MCP server.
   const regex = new RegexService();
 
-  const snap = async (session: string, scrollback: boolean, timeoutMs = 5000): Promise<Snap> =>
-    (await bridge.requestSession(session, 'snapshot', { scrollback }, timeoutMs)) as Snap;
+  const snap = async (
+    session: string,
+    opts: { scrollback: boolean; view?: 'viewport' | 'tail' | 'history' },
+    timeoutMs = 5000,
+  ): Promise<Snap> =>
+    (await bridge.requestSession(
+      session,
+      'snapshot',
+      { scrollback: opts.scrollback, ...(opts.view ? { view: opts.view } : {}) },
+      timeoutMs,
+    )) as Snap;
 
   server.registerTool(
     'list_sessions',
@@ -119,19 +128,46 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Read terminal screen',
       description:
-        'Return the current text of a terminal session. By default only the visible screen; set scrollback=true to include history (limited to the most recent 2000 rows; truncated=true means the start was dropped). Also reports cursor position and whether an alternate screen (vim/less/top) is active.',
+        'Return the current text of a terminal session. By default only the visible screen; scrollback=true (or view="history") includes history (limited to the most recent 2000 rows; truncated=true means the start was dropped). view="tail" reads the end of the buffer even when the user scrolled up. max_lines keeps only the last N lines. Also reports cursor position and whether an alternate screen (vim/less/top) is active.',
       inputSchema: {
         session: z.string().describe('Opaque session handle from list_sessions (do not parse it; re-list after reloads)'),
         scrollback: z.boolean().optional().describe('Include scrollback history (default false = visible screen only)'),
+        view: z
+          .enum(['viewport', 'tail', 'history'])
+          .optional()
+          .describe('Rows to read: the user-visible viewport (default), the end of the buffer (tail), or bounded history. Do not pass a conflicting scrollback value'),
+        max_lines: z
+          .number()
+          .int()
+          .optional()
+          .describe('Keep only the last N lines of the result; sets truncated=true when lines were dropped'),
       },
     },
     async (args) => {
       try {
-        const s = await snap(args.session, !!args.scrollback);
+        if (args.view && args.scrollback !== undefined && (args.view === 'history') !== !!args.scrollback) {
+          return text(
+            `view="${args.view}" conflicts with scrollback=${args.scrollback}. Pass either view or scrollback, not both.`,
+            true
+          );
+        }
+        const view = args.view;
+        const includeScrollback = view ? view === 'history' : !!args.scrollback;
+        const s = await snap(args.session, { scrollback: includeScrollback, view });
+        const maxLines = args.max_lines && args.max_lines > 0 ? args.max_lines : 0;
+        let body = s.text;
+        let truncated = !!s.truncated;
+        if (maxLines) {
+          const lines = body.split('\n');
+          if (lines.length > maxLines) {
+            body = lines.slice(-maxLines).join('\n');
+            truncated = true;
+          }
+        }
         const cursor = s.cursor ? `${s.cursor.y + 1},${s.cursor.x + 1}` : 'n/a';
         const screen = s.screen || (s.altScreen ? 'alternate' : 'unknown');
-        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${s.truncated ? ' truncated=true' : ''}`;
-        return text(`${meta}\n---\n${s.text}`);
+        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${truncated ? ' truncated=true' : ''}${maxLines ? ` max_lines=${maxLines}` : ''}`;
+        return text(`${meta}\n---\n${body}`);
       } catch (e: any) {
         return text(String(e?.message || e), true);
       }
@@ -232,13 +268,13 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           if (m.index < 0 || m.line === null) return null;
           return { line: m.line, lines_from_end: lines.length - 1 - m.index };
         };
-        let last = await snap(args.session, true);
+        let last = await snap(args.session, { scrollback: true });
         const initial = findMatch(last);
         if (initial) return text(JSON.stringify({ matched: true, already_present: true, ...initial }));
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
           await sleep(200);
-          last = await snap(args.session, true);
+          last = await snap(args.session, { scrollback: true });
           const m = findMatch(last);
           if (m) return text(JSON.stringify({ matched: true, already_present: false, ...m }));
         }

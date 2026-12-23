@@ -38,7 +38,10 @@ function setup(shellOpts = {}, { powerShell = false } = {}) {
       ];
     },
     async requestSession(session, method, params) {
-      if (method === 'snapshot') return shell.snapshot({ scrollback: !!params.scrollback });
+      if (method === 'snapshot') {
+        bridge.lastSnapshotParams = params;
+        return shell.snapshot({ scrollback: !!params.scrollback });
+      }
       throw new Error('unexpected method ' + method);
     },
     async runCommand(session, opts) {
@@ -107,6 +110,35 @@ test('run_command refuses alt-screen sessions without writing', async () => {
   assert.equal(res.isError, true);
   assert.equal(json(res).error_code, 'ALT_SCREEN');
   assert.deepEqual(shell.state.sends, []);
+});
+
+test('read_screen rejects conflicting view and scrollback values without reading', async () => {
+  const { tools, bridge } = setup();
+  const res = await tools.get('read_screen')({ session: SESSION, view: 'tail', scrollback: true });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /conflicts with scrollback/);
+  assert.equal(bridge.lastSnapshotParams, undefined);
+});
+
+test('read_screen forwards view=tail with scrollback=false', async () => {
+  const { tools, bridge } = setup();
+  const res = await tools.get('read_screen')({ session: SESSION, view: 'tail' });
+  assert.equal(res.isError, undefined);
+  assert.deepEqual(bridge.lastSnapshotParams, { scrollback: false, view: 'tail' });
+});
+
+test('read_screen max_lines keeps the newest lines and marks the result truncated', async () => {
+  const { tools, shell } = setup();
+  for (let i = 1; i <= 10; i++) shell.state.logical.push('L' + i);
+  const res = await tools.get('read_screen')({ session: SESSION, max_lines: 4 });
+  assert.equal(res.isError, undefined);
+  const out = res.content[0].text;
+  assert.match(out, /truncated=true/);
+  assert.match(out, /max_lines=4/);
+  const body = out.split('\n---\n')[1];
+  const lines = body.split('\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[lines.length - 1].includes('[root@fake ~]#'), true);
 });
 
 test('run_command timeout defaults to report (no Ctrl+C)', async () => {

@@ -227,6 +227,9 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     r = await rpc('snapshot', { id: rid, scrollback: false });
     const topText = r.result.text || '';
     log('G3 scrolled viewport reads from the top, not the bottom', r.ok && !topText.includes('L100') && topText.includes('L1'), topText.split('\n').slice(0, 4));
+    r = await rpc('snapshot', { id: rid, scrollback: false, view: 'tail' });
+    const tailRows = r.result && r.result.text ? r.result.text.split('\n') : [];
+    log('G4 tail read returns the buffer end while scrolled up', r.ok && tailRows.includes('L100') && !tailRows.includes('L1'), tailRows.slice(-4));
     term.scrollToBottom();
   } catch (e) {
     out.push({ name: 'EXCEPTION', pass: false, detail: String((e && e.stack) || e) });
