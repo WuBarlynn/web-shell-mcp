@@ -25,23 +25,10 @@ function htermRowText(row: Element): string {
   }
 }
 
-export function htermScreens(): HTMLElement[] {
-  const out: HTMLElement[] = [];
-  const scan = (root: Document | ShadowRoot) => {
-    try {
-      root.querySelectorAll('x-screen').forEach((s) => {
-        const el = s as HTMLElement;
-        if (el.isConnected && htermRowEls(el).length >= 2) out.push(el);
-      });
-      const all = root.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const sr = (all[i] as any).shadowRoot as ShadowRoot | null;
-        if (sr) scan(sr);
-      }
-    } catch {}
-  };
-  scan(document);
-  return out;
+// Candidates come from the shared page scan; a screen must expose at least two
+// rows to be treated as a terminal (a bare <x-screen> is not enough).
+export function htermScreens(candidates: HTMLElement[]): HTMLElement[] {
+  return candidates.filter((el) => el.isConnected && htermRowEls(el).length >= 2);
 }
 
 export function htermRows(screen: HTMLElement): string[] {

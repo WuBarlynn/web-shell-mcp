@@ -4,7 +4,8 @@
 import { htermRows, htermScreens, htermSnapshot } from './adapters/hterm';
 import { canvasModels, canvasSnapshot, canvasTerminalModels, canvasTextGrid, installCanvasHooks } from './canvas/model';
 import { elementFor, idFor, pruneDetached } from './discovery/registry';
-import { domRows, refreshTerminal, resolveTerminal, terminalElements, type TermBuffer, type XtermLike } from './discovery/xterm';
+import { scanPage } from './discovery/roots';
+import { domRows, refreshTerminal, resolveTerminal, type TermBuffer, type XtermLike } from './discovery/xterm';
 import { keyEv, MAX_INPUT_CHARS, toDomActions } from './input/keys';
 import { syntheticKeyInput } from './input/synthetic';
 
@@ -15,7 +16,8 @@ import { syntheticKeyInput } from './input/synthetic';
 
   function list() {
     const terms: any[] = [];
-    for (const el of terminalElements()) {
+    const roots = scanPage();
+    for (const el of roots.xterms) {
       const id = idFor(el);
       const term = resolveTerminal(el);
       const rect = el.getBoundingClientRect();
@@ -62,7 +64,7 @@ import { syntheticKeyInput } from './input/synthetic';
         screen: 'unknown',
       });
     }
-    for (const screen of htermScreens()) {
+    for (const screen of htermScreens(roots.screens)) {
       const id = idFor(screen);
       const rect = screen.getBoundingClientRect();
       const rows = htermRows(screen);

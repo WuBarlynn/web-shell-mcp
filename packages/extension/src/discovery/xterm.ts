@@ -172,23 +172,6 @@ export function forgetTerminal(el: Element): void {
   elMissAt.delete(el);
 }
 
-function collectXterms(root: Document | ShadowRoot, out: HTMLElement[]): void {
-  try {
-    out.push(...(Array.from(root.querySelectorAll('.xterm')) as HTMLElement[]));
-    const all = root.querySelectorAll('*');
-    for (let i = 0; i < all.length; i++) {
-      const sr = (all[i] as any).shadowRoot as ShadowRoot | null | undefined;
-      if (sr) collectXterms(sr, out);
-    }
-  } catch {}
-}
-
-export function terminalElements(): HTMLElement[] {
-  const out: HTMLElement[] = [];
-  collectXterms(document, out);
-  return out.filter((e) => e.isConnected);
-}
-
 export function domRows(el: HTMLElement): string[] {
   const rowsEl = el.querySelector('.xterm-rows');
   if (rowsEl && rowsEl.children.length) return Array.from(rowsEl.children).map((c) => (c as HTMLElement).textContent || '');
