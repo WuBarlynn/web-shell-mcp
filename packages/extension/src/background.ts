@@ -23,6 +23,15 @@ let welcomed = false;
 let connGen = 0;
 let reconnectTimer: number | null = null;
 let frameSeq = 0;
+// Diagnostics only: the error code of the last failed bridge request. No
+// messages, URLs or terminal text are kept, so the popup can show a code
+// without leaking page content.
+let lastFailure: { method: string; code: string; at: number } | null = null;
+
+function errorCode(message: string): string {
+  const m = /^([A-Z][A-Z0-9_]{2,40})(?::|\b)/.exec(message.trim());
+  return m ? m[1] : 'ERROR';
+}
 
 function loadCfg(): Promise<void> {
   return new Promise((resolve) => {
@@ -335,7 +344,9 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
       throw new Error('unknown method ' + m.method);
     }
   } catch (e: any) {
-    send({ type: 'res', id: m.id, ok: false, error: String(e?.message || e) });
+    const message = String(e?.message || e);
+    lastFailure = { method: String(m.method || ''), code: errorCode(message), at: Date.now() };
+    send({ type: 'res', id: m.id, ok: false, error: message });
   }
 }
 
@@ -459,6 +470,8 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
       port: cfg.port,
       configured: !!cfg.token,
       frames: frames.size,
+      version: chrome.runtime.getManifest().version,
+      lastFailure,
     });
     return true;
   }
@@ -486,6 +499,8 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
         configured: !!cfg.token,
         port: cfg.port,
         frames: out,
+        version: chrome.runtime.getManifest().version,
+        lastFailure,
       });
     });
     return true;

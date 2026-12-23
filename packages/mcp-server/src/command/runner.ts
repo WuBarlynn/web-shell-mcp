@@ -50,6 +50,8 @@ export interface RunOptions {
 export interface RunResult {
   run_id: string;
   ok: boolean;
+  /** Command environment that wrapped this run. */
+  profile: 'posix' | 'powershell';
   exit_code: number | null;
   /** PowerShell runs only: success state of the last statement ($?). */
   succeeded?: boolean;
@@ -93,9 +95,11 @@ function tailOf(snapshot: RunnerSnapshot | null): string {
  */
 export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promise<RunResult> {
   const runId = opts.runId ?? newRunId();
+  const profile = opts.profile === 'powershell' ? 'powershell' : 'posix';
   const result: RunResult = {
     run_id: runId,
     ok: false,
+    profile,
     exit_code: null,
     timed_out: false,
     truncated: false,
@@ -112,7 +116,7 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   let line: string;
   try {
     line =
-      opts.profile === 'powershell'
+      profile === 'powershell'
         ? buildPowerShellCommand(runId, opts.command, { maxCommandBytes: opts.maxCommandBytes }).line
         : buildPosixCommand(runId, opts.command, { maxCommandBytes: opts.maxCommandBytes }).line;
   } catch (e) {

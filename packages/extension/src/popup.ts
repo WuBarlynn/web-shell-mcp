@@ -9,6 +9,7 @@
   const statsEl = $('stats');
   const termList = $('term-list');
   const termCount = $('term-count');
+  const diagEl = $('diag');
   const portEl = $('port') as HTMLInputElement;
   const tokenEl = $('token') as HTMLInputElement;
   const saveEl = $('save') as HTMLButtonElement;
@@ -82,6 +83,8 @@
     configured: boolean;
     port: number;
     frames: PopupFrame[];
+    version?: string;
+    lastFailure?: { method: string; code: string; at: number } | null;
   }
 
   function el(tag: string, cls?: string, text?: string): HTMLElement {
@@ -104,6 +107,15 @@
     const total = frames.reduce((a, f) => a + f.terminals.length, 0);
     statsEl.textContent = `已注入 ${d.frames.length} 个页面框架 · 探测到 ${total} 个终端`;
     termCount.textContent = String(total);
+    const modeCounts = new Map<string, number>();
+    for (const f of d.frames || []) for (const t of f.terminals || []) modeCounts.set(t.mode, (modeCounts.get(t.mode) || 0) + 1);
+    const modeText = Array.from(modeCounts)
+      .map(([mode, n]) => `${mode}×${n}`)
+      .join(' ') || '无';
+    const failure = d.lastFailure ? `${d.lastFailure.method || '?'} → ${d.lastFailure.code}` : '无';
+    const version = d.version || (typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest().version : '?');
+    // Diagnostics: counts and error codes only, never page or terminal text.
+    diagEl.textContent = `扩展 v${version} · 注入 ${(d.frames || []).length} 个框架 · 终端 ${total}（${modeText}） · 上次失败：${failure}`;
     termList.textContent = '';
     if (!total) {
       termList.appendChild(el('div', 'empty', d.frames.length ? '未探测到终端。打开堡垒机会话页后会自动出现。' : '等待页面加载…'));

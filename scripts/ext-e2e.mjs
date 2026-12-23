@@ -672,6 +672,7 @@ try {
   assert(/当前页面/.test(popupText) && /探测到的终端/.test(popupText) && /设置/.test(popupText), 'popup shows page info, terminals section and settings', popupText.slice(0, 300));
   assert(/站点授权/.test(popupText) && /授权本站点/.test(popupText), 'popup shows the site authorization section', popupText.slice(0, 300));
   assert(/手动绑定/.test(popupText) && /点选终端区域/.test(popupText), 'popup shows the manual binding section', popupText.slice(0, 400));
+  assert(/诊断/.test(popupText) && /扩展 v\d+\.\d+\.\d+/.test(popupText), 'popup shows sanitized diagnostics', popupText.slice(-400));
   const prefill = await evalPopup(
     `(() => { const p = document.getElementById('port'); const t = document.getElementById('token'); return { port: p && p.value, tokenLen: t && t.value ? t.value.length : 0 }; })()`
   );

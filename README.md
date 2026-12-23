@@ -50,6 +50,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - 当前页面：当前标签页标题与 URL、已注入的页面框架数、探测到的终端总数
 - 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm` / `dom-grid`）、终端 id、`cols×rows`、`alt`/`hidden` 标记
 - 手动绑定：点「点选终端区域」后在页面上点输出区（Esc 取消），再点输入框（Esc 跳过）。绑定后该页面会出现 `dom-grid` 终端；只保存结构选择器与页面路径，不保存终端文本
+- 诊断：扩展版本、注入框架数、终端模式统计、上次失败的方法与错误码；只显示计数与错误码，不含页面或终端内容
 - 设置：直接在弹窗里填端口和 Token（同 `~/.web-shell-mcp/config.json`）点保存，扩展立刻重连；底部「选项页 ↗」打开完整选项页
 
 页面本身不做任何 UI 注入。
@@ -130,9 +131,9 @@ npm run build
 | 工具 | 作用 |
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
-| `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` 只保留最后 N 行）；返回光标、`alt_screen` 等元信息 |
-| `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
-| `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
+| `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` / `max_bytes` 只保留最后 N 行或字节预算内的尾部）；返回光标、`alt_screen` 等元信息 |
+| `run_command` | 执行 shell 命令，返回 JSON `{run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
+| `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互；也可用有序 `actions`（text/key）替代 `text`/`keys`，整批校验后才发送 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`）；`match_mode="literal"` 改为精确文本查找，不做正则回溯 |
 
 工作流：`list_sessions` → `read_screen` → `run_command`；卡在交互界面时 `send_input` + `read_screen`。
@@ -142,6 +143,7 @@ npm run build
 | 字段 | 含义 |
 | --- | --- |
 | `exit_code` | 命令退出码（POSIX 0–255）；只有看到完整 END 记录才给出，否则为 `null`。PowerShell 运行只在确实启动了原生进程时给出，纯 cmdlet 运行为 `null` |
+| `profile` | 本次使用的命令环境：`posix` 或 `powershell` |
 | `succeeded` | 仅 PowerShell 运行：最后一条语句的 `$?` 成功状态；`false` 表示非终止错误，不影响 `ok`（命令本身已完成） |
 | `output` | BEGIN 与 END 之间的输出；`truncated_reason` 说明为何不完整（`BEGIN_MISSING` / `OUTPUT_TOO_LONG` / `TIMEOUT`） |
 | `delivery` | `not_sent`（未写入）/ `dispatched`（已写入）/ `unknown`（无法确认是否送达） |

@@ -73,6 +73,9 @@ function mapKey(token: string): string {
 }
 
 const MAX_LITERAL_CHARS = 4096;
+// Matches the page hook's per-call cap, so oversized writes fail before they
+// reach the browser.
+const MAX_SEND_CHARS = 128 * 1024;
 
 /** Plain substring search over lines, keeping the newest match. */
 function findLastLiteral(needle: string, lines: string[]): { line: string | null; index: number } {
@@ -80,6 +83,28 @@ function findLastLiteral(needle: string, lines: string[]): { line: string | null
     if (lines[i].includes(needle)) return { line: lines[i], index: i };
   }
   return { line: null, index: -1 };
+}
+
+/**
+ * Keep the tail of `text` within a UTF-8 byte budget without splitting a code
+ * point, and start on a line boundary when the cut landed mid-line.
+ */
+function truncateUtf8Tail(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let bytes = 0;
+  let cut = text.length;
+  for (const ch of Array.from(text).reverse()) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    cut -= ch.length;
+  }
+  let out = text.slice(cut);
+  if (cut > 0 && text[cut - 1] !== '\n') {
+    const nl = out.indexOf('\n');
+    out = nl >= 0 ? out.slice(nl + 1) : '';
+  }
+  return out || text.slice(cut);
 }
 
 export function registerTools(server: McpServer, bridge: Bridge): void {
@@ -151,6 +176,13 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           .int()
           .optional()
           .describe('Keep only the last N lines of the result; sets truncated=true when lines were dropped'),
+        max_bytes: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000000)
+          .optional()
+          .describe('Keep only the UTF-8 tail within this byte budget; sets truncated=true when text was dropped'),
       },
     },
     async (args) => {
@@ -165,6 +197,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         const includeScrollback = view ? view === 'history' : !!args.scrollback;
         const s = await snap(args.session, { scrollback: includeScrollback, view });
         const maxLines = args.max_lines && args.max_lines > 0 ? args.max_lines : 0;
+        const maxBytes = args.max_bytes && args.max_bytes > 0 ? args.max_bytes : 0;
         let body = s.text;
         let truncated = !!s.truncated;
         if (maxLines) {
@@ -174,9 +207,16 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
             truncated = true;
           }
         }
+        if (maxBytes) {
+          const cut = truncateUtf8Tail(body, maxBytes);
+          if (cut !== body) {
+            body = cut;
+            truncated = true;
+          }
+        }
         const cursor = s.cursor ? `${s.cursor.y + 1},${s.cursor.x + 1}` : 'n/a';
         const screen = s.screen || (s.altScreen ? 'alternate' : 'unknown');
-        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${truncated ? ' truncated=true' : ''}${maxLines ? ` max_lines=${maxLines}` : ''}`;
+        const meta = `mode=${s.mode} cols=${s.cols} rows=${s.rows} screen=${screen} alt_screen=${s.altScreen} cursor=${cursor}${truncated ? ' truncated=true' : ''}${maxLines ? ` max_lines=${maxLines}` : ''}${maxBytes ? ` max_bytes=${maxBytes}` : ''}`;
         return text(`${meta}\n---\n${body}`);
       } catch (e: any) {
         return text(String(e?.message || e), true);
@@ -232,7 +272,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Send raw input / keys',
       description:
-        'Send raw keystrokes to the session, as if typed by the user. Use for interactive flows run_command cannot handle: sudo/password prompts (let the human type secrets where possible), pager/vim commands, answering y/n, or Ctrl+C. "text" is sent verbatim first; each entry in "keys" is a named key sent after it. Only named keys go in "keys" (e.g. ["esc"], then text ":q" with keys ["enter"]); any literal characters must go in "text".',
+        'Send raw keystrokes to the session, as if typed by the user. Use for interactive flows run_command cannot handle: sudo/password prompts (let the human type secrets where possible), pager/vim commands, answering y/n, or Ctrl+C. "text" is sent verbatim first; each entry in "keys" is a named key sent after it. Only named keys go in "keys" (e.g. ["esc"], then text ":q" with keys ["enter"]); any literal characters must go in "text". Alternatively pass ordered "actions" (text/key items) instead of text/keys; the whole batch is validated before anything is sent.',
       inputSchema: {
         session: z.string().describe('Opaque session handle from list_sessions'),
         text: z.string().optional().describe('Literal text to type (any characters, sent verbatim)'),
@@ -240,13 +280,43 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
           .array(z.string())
           .optional()
           .describe('Named keys sent in order, e.g. ["enter"], ["ctrl+c"], ["up", "up", "enter"]; for vim use keys ["esc"] then text ":q" + keys ["enter"]'),
+        actions: z
+          .array(
+            z.discriminatedUnion('type', [
+              z.object({ type: z.literal('text'), text: z.string() }),
+              z.object({ type: z.literal('key'), key: z.string() }),
+            ])
+          )
+          .optional()
+          .describe('Ordered text/key actions, e.g. [{"type":"text","text":":q"},{"type":"key","key":"enter"}]. Mutually exclusive with text/keys'),
       },
     },
     async (args) => {
       try {
-        let data = args.text ?? '';
-        for (const k of args.keys ?? []) data += mapKey(k);
-        if (!data) return text('Nothing to send: pass text and/or keys.', true);
+        let data: string;
+        if (args.actions !== undefined) {
+          if (args.text !== undefined || args.keys !== undefined) {
+            return text('actions is mutually exclusive with text/keys; pass one form only.', true);
+          }
+          if (!args.actions.length) return text('actions must contain at least one item.', true);
+          const parts: string[] = [];
+          for (const a of args.actions) {
+            if (a.type === 'text') {
+              if (!a.text) return text('text actions must not be empty.', true);
+              parts.push(a.text);
+            } else {
+              parts.push(mapKey(a.key));
+            }
+          }
+          data = parts.join('');
+        } else {
+          data = args.text ?? '';
+          for (const k of args.keys ?? []) data += mapKey(k);
+        }
+        if (!data) return text('Nothing to send: pass actions, text and/or keys.', true);
+        if (data.length > MAX_SEND_CHARS) {
+          return text(`INPUT_TOO_LARGE: refusing to send more than ${MAX_SEND_CHARS} characters in one call.`, true);
+        }
         const r = await bridge.sendInput(args.session, data);
         return text(`Sent ${data.length} char(s)${r?.mode ? ` (via ${r.mode})` : ''}.`);
       } catch (e: any) {

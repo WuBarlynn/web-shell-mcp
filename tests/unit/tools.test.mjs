@@ -83,6 +83,7 @@ test('run_command returns structured JSON and completes a wrapped marker', async
   assert.equal(out.output, 'hello world');
   assert.equal(out.delivery, 'dispatched');
   assert.equal(out.run_id, RUN_ID);
+  assert.equal(out.profile, 'posix');
   assert.equal(shell.state.sends.length, 1);
 });
 
@@ -100,6 +101,7 @@ test('run_command profile=powershell reaches the runner and reports succeeded wi
   const out = json(res);
   assert.equal(out.ok, true);
   assert.equal(out.succeeded, true);
+  assert.equal(out.profile, 'powershell');
   assert.equal(out.exit_code, null);
   assert.equal(out.output, 'hi');
 });
@@ -139,6 +141,50 @@ test('read_screen max_lines keeps the newest lines and marks the result truncate
   const lines = body.split('\n');
   assert.equal(lines.length, 4);
   assert.equal(lines[lines.length - 1].includes('[root@fake ~]#'), true);
+});
+
+test('read_screen max_bytes keeps a UTF-8-safe tail and marks truncation', async () => {
+  const { tools, shell } = setup();
+  shell.state.logical.push('开头-' + '中'.repeat(40), 'tail-marker');
+  const res = await tools.get('read_screen')({ session: SESSION, max_bytes: 60 });
+  assert.equal(res.isError, undefined);
+  const out = res.content[0].text;
+  assert.match(out, /truncated=true/);
+  assert.match(out, /max_bytes=60/);
+  const body = out.split('\n---\n')[1];
+  assert.ok(Buffer.byteLength(body, 'utf8') <= 60, String(Buffer.byteLength(body, 'utf8')));
+  assert.equal(body.includes('tail-marker'), true);
+  assert.equal(body.includes('开头-'), false);
+  assert.equal(body.endsWith('[root@fake ~]# '), true);
+  assert.equal(body.includes('\ufffd'), false);
+});
+
+test('send_input actions are dispatched in order and validated before sending', async () => {
+  const { tools, shell } = setup();
+  const ok = await tools.get('send_input')({
+    session: SESSION,
+    actions: [
+      { type: 'text', text: 'ab' },
+      { type: 'key', key: 'enter' },
+      { type: 'text', text: 'cd' },
+    ],
+  });
+  assert.equal(ok.isError, undefined);
+  assert.match(ok.content[0].text, /Sent 5 char/);
+  assert.equal(shell.state.sends[shell.state.sends.length - 1], 'ab\rcd');
+
+  const before = shell.state.sends.length;
+  const badKey = await tools.get('send_input')({ session: SESSION, actions: [{ type: 'key', key: 'nope' }] });
+  assert.equal(badKey.isError, true);
+  assert.equal(shell.state.sends.length, before);
+
+  const mixed = await tools.get('send_input')({ session: SESSION, text: 'x', actions: [{ type: 'text', text: 'y' }] });
+  assert.equal(mixed.isError, true);
+  assert.match(mixed.content[0].text, /mutually exclusive/);
+  assert.equal(shell.state.sends.length, before);
+
+  const empty = await tools.get('send_input')({ session: SESSION, actions: [] });
+  assert.equal(empty.isError, true);
 });
 
 test('run_command timeout defaults to report (no Ctrl+C)', async () => {
