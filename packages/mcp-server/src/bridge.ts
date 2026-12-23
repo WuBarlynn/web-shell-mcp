@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
+import { runShellCommand, type RunOptions, type RunResult, type RunnerSnapshot } from './command/runner.js';
+import { newRunId } from './command/marker.js';
+import {
+  SessionRegistry,
+  StaleSessionError,
+  parseBrowserKey,
+  targetKey,
+  type SessionTarget,
+} from './sessions.js';
 
 export interface SessionInfo {
   session: string;
@@ -11,6 +20,7 @@ export interface SessionInfo {
   altScreen: boolean;
   visible: boolean;
   browser: number;
+  warnings: string[];
 }
 
 export type BridgeMode = 'primary' | 'proxy';
@@ -29,23 +39,59 @@ interface ProxyPending {
   timer: NodeJS.Timeout;
 }
 
+type LockState = 'validating' | 'dispatched' | 'waiting';
+
+interface SessionLock {
+  runId: string;
+  callerId: number;
+  state: LockState;
+  expiresAt: number;
+}
+
+/** Bumped whenever the browser <-> bridge message contract changes. */
+const BRIDGE_PROTO = 2;
+const FEATURES = ['opaque-sessions', 'owner-runs', 'document-id'];
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 function tokenMatches(a: string, b: string): boolean {
   const ha = crypto.createHash('sha256').update(a).digest();
   const hb = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
 
+function wireKey(t: SessionTarget, proto: number): string {
+  // Extensions older than proto 2 only understand tab:frame:terminal.
+  return proto >= 2 ? `${t.tabId}:${t.frameId}:${t.docId}:${t.terminalId}` : `${t.tabId}:${t.frameId}:${t.terminalId}`;
+}
+
+function isUncertainResult(r: RunResult): boolean {
+  if (r.delivery === 'not_sent') return false;
+  if (r.delivery === 'unknown') return true;
+  if (r.timed_out) return true;
+  return r.error_code === 'DELIVERY_UNKNOWN' || r.error_code === 'SNAPSHOT_FAILED' || r.error_code === 'OUTPUT_INCOMPLETE';
+}
+
 // One process owns the bridge port ("primary"). If several MCP clients launch
 // the server at once, the extra processes attach to the owner as proxies and
 // forward tool requests over the same WebSocket. If the owner goes away, a
 // proxy promotes itself back to primary so the remaining clients keep working.
+//
+// The owner is the single writer for each terminal: run_command executes here
+// (never in a proxy), so two MCP clients cannot interleave keystrokes. It also
+// owns the opaque session handles and the per-session write locks.
 export class Bridge {
   private wss?: WebSocketServer;
   private clients = new Map<WebSocket, number>();
   private clientById = new Map<number, WebSocket>();
+  private clientProto = new Map<number, number>();
+  private peerIds = new Map<WebSocket, number>();
   private pending = new Map<string, Pending>();
   private seq = 0;
   private nextClientId = 1;
+  private registry = new SessionRegistry();
+  private locks = new Map<string, SessionLock>();
+  private uncertain = new Set<string>();
 
   // proxy-mode state
   private proxyMode = false;
@@ -122,6 +168,10 @@ export class Bridge {
     return this.proxyMode ? this.lastKnownClients : this.clients.size;
   }
 
+  private callerIdFor(ws: WebSocket): number {
+    return this.clients.get(ws) ?? this.peerIds.get(ws) ?? 0;
+  }
+
   private onConnection(ws: WebSocket): void {
     let authed = false;
     let alive = true;
@@ -158,12 +208,25 @@ export class Bridge {
           authed = true;
           clearTimeout(helloTimer);
           const isPeer = m.role === 'peer';
-          if (!isPeer) {
-            const id = this.nextClientId++;
-            this.clients.set(ws, id);
-            this.clientById.set(id, ws);
+          const proto = Number.isInteger(m.proto) ? Number(m.proto) : 1;
+          let clientId: number | undefined;
+          if (isPeer) {
+            this.peerIds.set(ws, this.nextClientId++);
+          } else {
+            clientId = this.nextClientId++;
+            this.clients.set(ws, clientId);
+            this.clientById.set(clientId, ws);
+            this.clientProto.set(clientId, proto);
           }
-          ws.send(JSON.stringify({ type: 'welcome', role: isPeer ? 'peer' : 'owner', clientId: this.clients.get(ws) }));
+          ws.send(
+            JSON.stringify({
+              type: 'welcome',
+              role: isPeer ? 'peer' : 'owner',
+              clientId,
+              proto: BRIDGE_PROTO,
+              features: FEATURES,
+            })
+          );
         } else {
           ws.close(4001, 'unauthorized');
         }
@@ -186,7 +249,13 @@ export class Bridge {
       clearInterval(pingTimer);
       const cid = this.clients.get(ws);
       this.clients.delete(ws);
-      if (cid !== undefined) this.clientById.delete(cid);
+      this.peerIds.delete(ws);
+      if (cid !== undefined) {
+        this.clientById.delete(cid);
+        this.clientProto.delete(cid);
+        // Handles for a browser that is gone must not resolve again.
+        this.registry.invalidateClient(cid);
+      }
       // Requests written to this socket can never be answered now; reject them
       // immediately instead of waiting for their individual timeouts. Ids are
       // never reused, so a late reply cannot resolve a newer request.
@@ -207,6 +276,10 @@ export class Bridge {
         result = { sessions: await this.listSessions(), clients: this.clients.size };
       } else if (m.method === 'requestSession') {
         result = await this.requestSession(String(m.params?.session), String(m.params?.method), m.params?.params, Number(m.params?.timeoutMs) || 5000);
+      } else if (m.method === 'runCommand') {
+        result = await this.runCommand(String(m.params?.session), m.params?.opts || {}, this.callerIdFor(ws));
+      } else if (m.method === 'sendInput') {
+        result = await this.sendInput(String(m.params?.session), String(m.params?.data ?? ''), this.callerIdFor(ws));
       } else {
         throw new Error('unknown proxy method ' + String(m.method));
       }
@@ -244,7 +317,7 @@ export class Bridge {
         }
       });
       ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'hello', token: this.token, role: 'peer' }));
+        ws.send(JSON.stringify({ type: 'hello', token: this.token, role: 'peer', proto: BRIDGE_PROTO }));
       });
       ws.on('close', () => {
         if (!settled) {
@@ -363,31 +436,63 @@ export class Bridge {
       return (r?.sessions || []) as SessionInfo[];
     }
     const entries = Array.from(this.clients.entries());
-    const out: SessionInfo[] = [];
+    const rows: { info: SessionInfo; target: SessionTarget }[] = [];
+    const seenByClient = new Map<number, Set<string>>();
+    const listed = new Set<number>();
     await Promise.all(
       entries.map(async ([ws, clientId]) => {
+        const seen = new Set<string>();
+        seenByClient.set(clientId, seen);
+        const proto = this.clientProto.get(clientId) ?? 1;
         try {
           const r = await this.request(ws, 'list', {}, 3500);
+          listed.add(clientId);
           for (const s of r?.sessions || []) {
-            out.push({
-              session: `c${clientId}:${s.key}`,
-              title: String(s.title || ''),
-              url: String(s.url || ''),
-              cols: Number(s.cols) || 0,
-              rows: Number(s.rows) || 0,
-              mode: String(s.mode || ''),
-              altScreen: !!s.altScreen,
-              visible: !!s.visible,
-              browser: clientId,
+            const parsed = parseBrowserKey(String(s?.key || ''));
+            if (!parsed) continue;
+            const target: SessionTarget = { clientId, ...parsed };
+            seen.add(targetKey(target));
+            rows.push({
+              target,
+              info: {
+                session: this.registry.issue(target),
+                title: String(s.title || ''),
+                url: String(s.url || ''),
+                cols: Number(s.cols) || 0,
+                rows: Number(s.rows) || 0,
+                mode: String(s.mode || ''),
+                altScreen: !!s.altScreen,
+                visible: !!s.visible,
+                browser: clientId,
+                warnings: proto < 2 ? ['EXTENSION_OUTDATED'] : [],
+              },
             });
           }
         } catch {
-          // one unresponsive browser must not break the listing
+          // One unresponsive browser must not break the listing, and must not
+          // drop its handles either (it did not prove the terminals went away).
         }
       })
     );
-    out.sort((a, b) => a.session.localeCompare(b.session, undefined, { numeric: true }));
-    return out;
+    for (const [clientId, seen] of seenByClient) {
+      if (listed.has(clientId)) this.registry.retainClient(clientId, seen);
+    }
+    rows.sort(
+      (a, b) =>
+        a.target.clientId - b.target.clientId ||
+        a.target.tabId - b.target.tabId ||
+        a.target.frameId - b.target.frameId ||
+        a.target.terminalId.localeCompare(b.target.terminalId, undefined, { numeric: true })
+    );
+    return rows.map((r) => r.info);
+  }
+
+  private browserFor(target: SessionTarget): WebSocket {
+    const ws = this.clientById.get(target.clientId);
+    if (!ws || !this.clients.has(ws)) {
+      throw new StaleSessionError('STALE_SESSION: the browser that owns this session is disconnected. Open the tab again and call list_sessions.');
+    }
+    return ws;
   }
 
   async requestSession(session: string, method: string, params: any, timeoutMs = 5000): Promise<any> {
@@ -395,12 +500,101 @@ export class Bridge {
       if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
       return this.fwd('requestSession', { session, method, params, timeoutMs }, timeoutMs + 3000);
     }
-    const m = /^c(\d+):(\d+:\d+:t\d+)$/.exec(session);
-    if (!m) throw new Error(`malformed session id "${session}" (use ids returned by list_sessions)`);
-    const ws = this.clientById.get(Number(m[1]));
-    if (!ws || !this.clients.has(ws)) {
-      throw new Error(`the browser owning session ${session} is disconnected — open/reload the bastion tab and call list_sessions again`);
+    const target = this.registry.resolve(session);
+    const ws = this.browserFor(target);
+    const result = await this.request(ws, method, { ...params, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, timeoutMs);
+    // Only a successful screen read counts as verification after an uncertain run.
+    if (method === 'snapshot') this.uncertain.delete(targetKey(target));
+    return result;
+  }
+
+  private checkWritable(target: SessionTarget, isInterrupt: boolean): void {
+    const key = targetKey(target);
+    const lock = this.locks.get(key);
+    if (lock) {
+      if (lock.expiresAt <= Date.now()) {
+        this.locks.delete(key);
+        if (lock.state !== 'validating') this.uncertain.add(key);
+      } else {
+        // Only the caller owning the run may interrupt it; a live lock blocks
+        // every other writer, including Ctrl+C.
+        throw new Error(
+          'SESSION_BUSY: another client is running a command in this session. Wait for it (read_screen / wait_for) before sending input.'
+        );
+      }
     }
-    return this.request(ws, method, { ...params, key: m[2] }, timeoutMs);
+    if (this.uncertain.has(key) && !isInterrupt) {
+      throw new Error(
+        'RUN_UNCERTAIN: the previous run in this session ended without a confirmed result. Call read_screen to verify the session; if a command is still running, send Ctrl+C with send_input (allowed).'
+      );
+    }
+  }
+
+  private acquire(target: SessionTarget, runId: string, callerId: number, timeoutMs: number): void {
+    const key = targetKey(target);
+    this.checkWritable(target, false);
+    this.locks.set(key, {
+      runId,
+      callerId,
+      state: 'validating',
+      // A crashed owner must not leave a lock forever; the generous margin
+      // covers a slow canvas keystroke dispatch.
+      expiresAt: Date.now() + timeoutMs + 120000,
+    });
+  }
+
+  private release(target: SessionTarget, runId: string): void {
+    const key = targetKey(target);
+    const lock = this.locks.get(key);
+    if (lock && lock.runId === runId) this.locks.delete(key);
+  }
+
+  /** Run a command in the owner process so only one writer exists per terminal. */
+  async runCommand(session: string, opts: RunOptions, callerId = 0): Promise<RunResult> {
+    if (this.proxyMode) {
+      if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
+      const timeoutMs = Math.max(1, Number(opts?.timeoutMs) || 30000);
+      const { onDispatched: _localHook, ...wireOpts } = opts;
+      return (await this.fwd('runCommand', { session, opts: wireOpts }, timeoutMs + 30000)) as RunResult;
+    }
+    const target = this.registry.resolve(session);
+    const runId = opts.runId ?? newRunId();
+    this.acquire(target, runId, callerId, Math.max(1, opts.timeoutMs || 30000));
+    const ws = this.browserFor(target);
+    const key = wireKey(target, this.clientProto.get(target.clientId) ?? 1);
+    try {
+      const result = await runShellCommand(
+        {
+          ...opts,
+          runId,
+          onDispatched: () => {
+            const lock = this.locks.get(targetKey(target));
+            if (lock && lock.runId === runId) lock.state = 'dispatched';
+          },
+        },
+        {
+          snapshot: (view, timeout): Promise<RunnerSnapshot> => this.request(ws, 'snapshot', { scrollback: view.scrollback, key }, timeout),
+          send: (data, timeout) => this.request(ws, 'input', { data, key }, timeout),
+          now: () => Date.now(),
+          sleep,
+        }
+      );
+      if (isUncertainResult(result)) this.uncertain.add(targetKey(target));
+      return result;
+    } finally {
+      this.release(target, runId);
+    }
+  }
+
+  async sendInput(session: string, data: string, callerId = 0): Promise<any> {
+    void callerId;
+    if (this.proxyMode) {
+      if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
+      return this.fwd('sendInput', { session, data }, 15000);
+    }
+    const target = this.registry.resolve(session);
+    this.checkWritable(target, data === '\x03');
+    const ws = this.browserFor(target);
+    return this.request(ws, 'input', { data, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, 10000);
   }
 }

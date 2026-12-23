@@ -1,6 +1,10 @@
 // Smoke test: real MCP server (stdio) + fake browser extension client that
 // simulates an xterm.js terminal (40 columns, soft-wrap metadata) and a minimal
 // POSIX shell that decodes the real run_command wrapper.
+//
+// Also covers the owner-side guarantees: opaque session handles, one writer per
+// terminal across processes (R4), RUN_UNCERTAIN gating after an unconfirmed run,
+// and document-replacement invalidation.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +43,7 @@ const waitFor = async (fn, ms, label) => {
   while (Date.now() < end) {
     const v = await fn();
     if (v) return v;
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error('timeout waiting for ' + label);
 };
@@ -49,6 +53,7 @@ const PROMPT = '[root@bastion ~]# ';
 // Narrow enough that result records (39-43 chars) wrap onto a second row.
 const COLS = 40;
 const ROWS = 24;
+let fakeDocId = 'doc1';
 const shell = {
   logical: [PROMPT],
   cur: '',
@@ -123,9 +128,6 @@ const shell = {
       }
     }
   },
-  snapshotHang() {
-    this.hang = false;
-  },
   snapshot(scrollback) {
     const rows = this.physical();
     const shown = scrollback ? rows : rows.slice(-ROWS);
@@ -149,7 +151,7 @@ const shell = {
 
 let fakeWs = null;
 let fakeStop = false;
-const fakeCfg = { port: 0, token: '' };
+const fakeCfg = { port: 0, token: '', proto: 2 };
 
 function connectFakeBrowser() {
   return new Promise((resolve, reject) => {
@@ -162,7 +164,7 @@ function connectFakeBrowser() {
     ws.on('close', () => {
       if (!fakeStop) setTimeout(() => connectFakeBrowser().catch(() => {}), 250);
     });
-    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', token: fakeCfg.token })));
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', token: fakeCfg.token, proto: fakeCfg.proto })));
     ws.on('message', (raw) => {
       const m = JSON.parse(String(raw));
       if (m.type === 'welcome') {
@@ -179,7 +181,7 @@ function connectFakeBrowser() {
           reply(true, {
             sessions: [
               {
-                key: '1:0:t1',
+                key: `1:0:${fakeDocId}:t1`,
                 url: 'https://bastion.example.com/#/terminal',
                 title: 'JumpServer test session',
                 cols: COLS,
@@ -191,9 +193,10 @@ function connectFakeBrowser() {
             ],
           });
         } else if (m.method === 'snapshot') {
-          if (m.params.key !== '1:0:t1') throw new Error('terminal frame is gone (tab closed, navigated, or iframe removed)');
+          if (m.params.key !== `1:0:${fakeDocId}:t1`) throw new Error('the document was reloaded or replaced — call list_sessions again');
           reply(true, shell.snapshot(!!m.params.scrollback));
         } else if (m.method === 'input') {
+          if (m.params.key !== `1:0:${fakeDocId}:t1`) throw new Error('the document was reloaded or replaced — call list_sessions again');
           shell.apply(String(m.params.data));
           reply(true, { ok: true, mode: 'core' });
         } else {
@@ -205,6 +208,12 @@ function connectFakeBrowser() {
     });
   });
 }
+
+const sessionFromList = (text) => {
+  const m = /^(s_[A-Za-z0-9_-]+)$/m.exec(text);
+  return m ? m[1] : null;
+};
+const call = async (client, name, args) => (await client.callTool({ name, arguments: args })).content[0].text;
 
 // ---- run ----
 const transport = new StdioClientTransport({
@@ -241,9 +250,16 @@ try {
   await connectFakeBrowser();
   const listRes = await client.callTool({ name: 'list_sessions', arguments: {} });
   const listText = listRes.content[0].text;
-  assert(!listRes.isError && listText.includes('c1:1:0:t1') && listText.includes('JumpServer test session'), 'list_sessions returns fake session id c1:1:0:t1');
+  assert(!listRes.isError && listText.includes('JumpServer test session'), 'list_sessions returns the fake session');
+  const sid = sessionFromList(listText);
+  assert(!!sid && /^s_[A-Za-z0-9_-]+$/.test(sid) && !sid.includes(':'), 'session ids are opaque handles (' + sid + ')');
 
-  const sid = 'c1:1:0:t1';
+  const listAgain = await client.callTool({ name: 'list_sessions', arguments: {} });
+  assert(sessionFromList(listAgain.content[0].text) === sid, 're-listing the same terminal returns the same handle');
+
+  const legacy = await client.callTool({ name: 'read_screen', arguments: { session: 'c1:1:0:t1' } });
+  assert(legacy.isError === true && /STALE_SESSION/.test(legacy.content[0].text), 'legacy/unknown id formats are rejected with STALE_SESSION');
+
   const runEcho = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo hello world' } });
   const echoJson = JSON.parse(runEcho.content[0].text);
   assert(
@@ -280,12 +296,20 @@ try {
     'timeout with on_timeout=report does not send Ctrl+C'
   );
   assert(hangReport.output_source === 'screen_tail' && hangReport.delivery === 'dispatched', 'timeout reports delivery + screen tail');
-  const ctrlC = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['ctrl+c'] } });
-  assert(!ctrlC.isError && shell.interrupts === 1, 'send_input ctrl+c recovers a reported timeout');
 
-  const runAfter = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo after' } });
-  const afterJson = JSON.parse(runAfter.content[0].text);
-  assert(afterJson.exit_code === 0 && afterJson.output === 'after', 'session usable after timeout');
+  // An unconfirmed run blocks new writes until the screen has been read.
+  const blocked = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo blocked' } });
+  assert(blocked.isError === true && /RUN_UNCERTAIN/.test(blocked.content[0].text), 'unconfirmed run blocks the next run with RUN_UNCERTAIN');
+  const blockedType = await client.callTool({ name: 'send_input', arguments: { session: sid, text: 'abc' } });
+  assert(blockedType.isError === true && /RUN_UNCERTAIN/.test(blockedType.content[0].text), 'unconfirmed run blocks plain input');
+
+  const ctrlC = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['ctrl+c'] } });
+  assert(!ctrlC.isError && shell.interrupts === 1, 'Ctrl+C is still allowed while the result is unconfirmed');
+  const verified = await client.callTool({ name: 'read_screen', arguments: { session: sid } });
+  assert(!verified.isError, 'read_screen verifies the session');
+  const afterUncertain = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo after' } });
+  const afterJson = JSON.parse(afterUncertain.content[0].text);
+  assert(afterJson.exit_code === 0 && afterJson.output === 'after', 'session usable after the screen was verified');
 
   const runHangInterrupt = await client.callTool({
     name: 'run_command',
@@ -296,7 +320,7 @@ try {
     runHangInterrupt.isError === true && hangInterrupt.timed_out === true && hangInterrupt.interrupted === true && shell.interrupts === 2,
     'on_timeout=interrupt sends exactly one Ctrl+C'
   );
-
+  await client.callTool({ name: 'read_screen', arguments: { session: sid } });
   const runAfterInterrupt = await client.callTool({ name: 'run_command', arguments: { session: sid, command: 'echo recovered' } });
   assert(JSON.parse(runAfterInterrupt.content[0].text).output === 'recovered', 'session usable after interrupt');
 
@@ -305,7 +329,7 @@ try {
 
   const waitRes = await client.callTool({ name: 'wait_for', arguments: { session: sid, pattern: '^typed$', timeout_ms: 2000 } });
   const waitJson = JSON.parse(waitRes.content[0].text);
-  assert(waitJson.matched === true && waitJson.line === 'typed', 'wait_for matches line produced by send_input :: ' + waitRes.content[0].text.slice(0, 300));
+  assert(waitJson.matched === true && waitJson.line === 'typed', 'wait_for matches line produced by send_input');
 
   const waitMiss = await client.callTool({ name: 'wait_for', arguments: { session: sid, pattern: 'NO_SUCH_PATTERN_XYZ', timeout_ms: 400 } });
   assert(JSON.parse(waitMiss.content[0].text).timed_out === true, 'wait_for times out cleanly');
@@ -319,10 +343,17 @@ try {
   const inheritedKey = await client.callTool({ name: 'send_input', arguments: { session: sid, keys: ['constructor'] } });
   assert(inheritedKey.isError === true && /unknown key/.test(inheritedKey.content[0].text), 'send_input rejects inherited Object names as keys');
 
-  const badSession = await client.callTool({ name: 'read_screen', arguments: { session: 'c1:9:9:t9' } });
-  assert(badSession.isError === true && /terminal frame is gone/.test(badSession.content[0].text), 'unknown terminal error is surfaced');
+  // ---- document replacement invalidates old handles ----
+  fakeDocId = 'doc2';
+  const relisted = await client.callTool({ name: 'list_sessions', arguments: {} });
+  const sid2 = sessionFromList(relisted.content[0].text);
+  assert(!!sid2 && sid2 !== sid, 'a reloaded document yields a new handle');
+  const staleRead = await client.callTool({ name: 'read_screen', arguments: { session: sid } });
+  assert(staleRead.isError === true && /STALE_SESSION/.test(staleRead.content[0].text), 'the old handle is rejected after the document changed');
+  const newRead = await client.callTool({ name: 'read_screen', arguments: { session: sid2 } });
+  assert(!newRead.isError, 'the new handle reads the same terminal');
 
-  // ---- multiple MCP clients: second instance attaches as proxy ----
+  // ---- R4: one writer per terminal across MCP processes ----
   const transport2 = new StdioClientTransport({
     command: process.execPath,
     args: [serverEntry],
@@ -334,10 +365,27 @@ try {
   try {
     const { tools: tools2 } = await client2.listTools();
     assert(tools2.length === 5, 'second MCP client exposes all 5 tools via proxy');
+
     const list2 = await client2.callTool({ name: 'list_sessions', arguments: {} });
-    assert(!list2.isError && list2.content[0].text.includes('c1:1:0:t1'), 'second client list_sessions works through proxy');
-    const run2 = await client2.callTool({ name: 'run_command', arguments: { session: 'c1:1:0:t1', command: 'echo via-proxy' } });
-    assert(JSON.parse(run2.content[0].text).output === 'via-proxy', 'second client run_command works through proxy');
+    const sidProxy = sessionFromList(list2.content[0].text);
+    assert(sidProxy === sid2, 'the proxy sees the same opaque handle as the owner');
+
+    const firstRun = client.callTool({ name: 'run_command', arguments: { session: sid2, command: 'hang', timeout_ms: 1500 } });
+    await waitFor(() => shell.hang === true, 4000, 'first run dispatched');
+    const secondRun = await client2.callTool({ name: 'run_command', arguments: { session: sid2, command: 'echo other' } });
+    assert(secondRun.isError === true && /SESSION_BUSY/.test(secondRun.content[0].text), 'a second process cannot run a command in the busy session');
+    const secondInput = await client2.callTool({ name: 'send_input', arguments: { session: sid2, text: 'x' } });
+    assert(secondInput.isError === true && /SESSION_BUSY/.test(secondInput.content[0].text), 'a second process cannot inject input into the busy session');
+    const readWhileBusy = await client2.callTool({ name: 'read_screen', arguments: { session: sid2 } });
+    assert(!readWhileBusy.isError, 'reading the screen is allowed while another process runs a command');
+
+    const firstJson = JSON.parse((await firstRun).content[0].text);
+    assert(firstJson.timed_out === true && firstJson.interrupted === false, 'the first run times out with report policy');
+
+    await client2.callTool({ name: 'send_input', arguments: { session: sid2, keys: ['ctrl+c'] } });
+    await client2.callTool({ name: 'read_screen', arguments: { session: sid2 } });
+    const run2 = await client2.callTool({ name: 'run_command', arguments: { session: sid2, command: 'echo via-proxy' } });
+    assert(JSON.parse(run2.content[0].text).output === 'via-proxy', 'the proxy runs commands once the session is verified');
 
     // owner exits -> proxy promotes itself to primary and keeps serving
     await client.close();
@@ -348,10 +396,11 @@ try {
       } catch {
         return null;
       }
-    }, 9000, 'proxy promotion after owner exit');
+    }, 12000, 'proxy promotion after owner exit');
     assert(!promoted.isError, 'proxy promotes to primary after owner exits');
     const list3 = await client2.callTool({ name: 'list_sessions', arguments: {} });
-    const sid3 = /(c\d+:\d+:\d+:t\d+)/.exec(list3.content[0].text)[1];
+    const sid3 = sessionFromList(list3.content[0].text);
+    assert(!!sid3, 'the promoted instance issues session handles');
     const run3 = await client2.callTool({ name: 'run_command', arguments: { session: sid3, command: 'echo promoted' } });
     assert(JSON.parse(run3.content[0].text).output === 'promoted', 'promoted instance drives the reconnected browser');
   } finally {

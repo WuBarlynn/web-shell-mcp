@@ -30,6 +30,8 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 - **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
 - **多客户端**：同一端口只有一个 server 进程当 owner；其它 MCP 客户端再拉起 server 时自动以 proxy 身份接入同一个 bridge（工具照常可用），owner 退出后 proxy 会自动接管端口，浏览器无缝重连。
+- **会话句柄与独占写入**：`list_sessions` 返回不透明句柄（`s_...`），由 owner 映射到 `浏览器连接 + tab + frame + documentId + 终端实例`；同一终端重复列举得到同一句柄，导航/重载/终端重建后旧句柄返回 `STALE_SESSION`。`run_command` 只在 owner 进程执行，同一终端同一时刻只有一个写者：其它进程/客户端得到 `SESSION_BUSY`。超时或送达未知的运行进入待核实状态，下一次写入要求先 `read_screen`（Ctrl+C 仍放行），避免在未确认的终端上继续叠加命令。
+- **协议协商**：扩展与 server 的 `hello/welcome` 交换 `proto` 与 `features`。旧扩展（proto 1）仍可读屏和运行命令（回落到 3 段内部 key、无 `lines` 元数据），但 `list_sessions` 会标注 `warnings: EXTENSION_OUTDATED`；server 与扩展请成对升级。
 - **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
 - **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
 - **输入**：xterm 实例直接调 `coreService.triggerDataEvent(data, true)`（内部用户输入路径）；xterm DOM 兜底按 xterm 源码规则合成 `input(insertText)` + 带 `keyCode` 的 `keydown`；canvas/hterm 合成**完整真实按键序列**到隐藏 textarea —— `keydown → keypress → 更新 textarea.value + input 事件 → keyup`（`keyCode/which/charCode/code` 齐全、`composed: true` 可穿 shadow DOM、遵循 `preventDefault`），兼容只认 keypress 的老式处理器和只认 input 事件的 textarea 处理器。
@@ -104,7 +106,7 @@ npm run build
 
 | 工具 | 作用 |
 | --- | --- |
-| `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回会话 id |
+| `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
 | `read_screen` | 读屏（默认可见区，`scrollback=true` 含历史）；返回光标、`alt_screen` 等元信息 |
 | `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
@@ -122,7 +124,15 @@ npm run build
 | `timed_out` / `interrupted` | 是否超时、是否按 `on_timeout="interrupt"` 发过 Ctrl+C |
 | `run_id` | 本次运行的随机 id，可用于对照屏幕上的 `WSM:<run_id>:...` 记录 |
 
-写入未确认或超时后**不会自动重发**：先用 `read_screen` 核实，再决定是否重试。
+写入未确认或超时后**不会自动重发**：先用 `read_screen` 核实，再决定是否重试。常见错误码：
+
+| 错误码 | 含义与处理 |
+| --- | --- |
+| `STALE_SESSION` | 句柄已失效（标签页关闭、文档重载、终端重建、浏览器重连），重新 `list_sessions` |
+| `SESSION_BUSY` | 另一个进程/客户端正在该终端执行命令，等待并用 `read_screen` 观察 |
+| `RUN_UNCERTAIN` | 上一次运行结果未知，先 `read_screen`；需要中断时 `send_input` 仍可发 Ctrl+C |
+| `ALT_SCREEN` / `DECODE_FAILED` | 全屏程序占用或 shell 缺 base64 解码器，先恢复普通提示符或改用 `send_input` |
+| `TIMEOUT` / `DELIVERY_UNKNOWN` | 命令可能仍在运行/可能已送达，禁止直接重发 |
 
 ## 限制与注意
 
@@ -132,6 +142,8 @@ npm run build
 - 单条命令解码后上限 48 KiB（编码后的发送行上限 70 KiB），超出直接返回 `COMMAND_TOO_LONG`，不会写入终端。
 - canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；软折行不可知，输出里的行边界按物理行保留。滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。
 - xterm 实例读屏：可见区从 `viewportY` 开始只读所需行，历史读取限制在最近 2000 行（`truncated_reason=HISTORY_LIMIT`），不再随 scrollback 总量线性变慢；用户向上滚动时读的是当前视口而不是底部。
+- 会话句柄与浏览器文档绑定：页面刷新、iframe 重建、终端重新挂载都会让旧句柄失效；server 与扩展的协议版本需成对升级（旧扩展仍可工作，但会标注 `EXTENSION_OUTDATED`）。
+- 同一终端同一时刻只允许一个写入者（由 owner 进程裁决，跨 MCP 客户端生效）；运行结束后若结果未确认，需先读屏再继续写入。
 - canvas 终端输入依赖页面处理合成键盘事件（绝大多数 jQuery/原生监听器都会处理；若页面校验 `isTrusted` 则无效——目前未见到此类堡垒机）。
 - 云桌面（RDP/VNC 位图模式，`putImageData`/`drawImage` 整屏位图）不是文本终端，不做文本重建，不支持。
 - 输出超过终端 scrollback 容量（xterm 默认 1000 行左右）会被截断（`truncated: true`）；canvas/hterm 只有当前视口。

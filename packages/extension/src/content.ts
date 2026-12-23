@@ -10,6 +10,12 @@
   let port: chrome.runtime.Port | null = null;
   let announced = 0;
   let retryMs = 250;
+  // Identifies this document instance. A reload/navigation produces a new id,
+  // so handles issued for the previous document can be invalidated.
+  const documentId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
 
   window.addEventListener('message', (ev) => {
     if (ev.source !== window) return;
@@ -38,7 +44,7 @@
   function announce(terminals: number): void {
     announced = terminals;
     try {
-      port?.postMessage({ type: 'hello', terminals, url: location.href, title: document.title });
+      port?.postMessage({ type: 'hello', terminals, documentId, url: location.href, title: document.title });
     } catch {}
   }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Web Shell MCP Bridge",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Exposes xterm.js terminals on web pages (web bastion hosts, ttyd, etc.) to the local Web Shell MCP server.",
   "minimum_chrome_version": "120",
   "permissions": [

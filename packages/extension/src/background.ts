@@ -5,6 +5,8 @@ interface FrameConn {
   port: chrome.runtime.Port;
   tabId: number;
   frameId: number;
+  /** Random id minted by this document's content script instance. */
+  docId: string;
   url: string;
   title: string;
   terminals: number;
@@ -63,11 +65,16 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
       const ports = Array.from(frames.values());
       const parts = await Promise.all(
         ports.map(async (fc) => {
+          // Do not expose a frame before the content script announced its
+          // document id; otherwise a session handle could be issued for an
+          // identity we cannot invalidate on navigation.
+          if (!fc.docId) return [];
           try {
             const r = await frameRpc(fc, 'list', {}, 2500);
             const list = Array.isArray(r?.terminals) ? r.terminals : [];
             return list.map((t: any) => ({
-              key: `${fc.tabId}:${fc.frameId}:${t.id}`,
+              // docId invalidates the id when the document is replaced.
+              key: `${fc.tabId}:${fc.frameId}:${fc.docId}:${t.id}`,
               tabId: fc.tabId,
               frameId: fc.frameId,
               url: r?.url || fc.url,
@@ -86,12 +93,15 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
       send({ type: 'res', id: m.id, ok: true, result: { sessions: parts.flat() } });
     } else if (m.method === 'snapshot' || m.method === 'input') {
       const key = String(m.params?.key || '');
-      const km = /^(\d+):(\d+):(t\d+)$/.exec(key);
+      const km = /^(\d+):(\d+):([A-Za-z0-9_-]{0,64}):(t\d+)$/.exec(key);
       if (!km) throw new Error('bad terminal key');
       const fc = frames.get(`${km[1]}:${km[2]}`);
       if (!fc) throw new Error('terminal frame is gone (tab closed, navigated, or iframe removed) — call list_sessions again');
+      if (km[3] && fc.docId && km[3] !== fc.docId) {
+        throw new Error('the document was reloaded or replaced — call list_sessions again');
+      }
       const { key: _key, ...rest } = m.params;
-      const result = await frameRpc(fc, m.method, { ...rest, id: km[3] }, m.method === 'snapshot' ? 4000 : 10000);
+      const result = await frameRpc(fc, m.method, { ...rest, id: km[4] }, m.method === 'snapshot' ? 4000 : 10000);
       send({ type: 'res', id: m.id, ok: true, result });
     } else {
       throw new Error('unknown method ' + m.method);
@@ -124,7 +134,7 @@ function connect(): void {
   ws = sock;
   sock.onopen = () => {
     if (gen !== connGen) return;
-    sock.send(JSON.stringify({ type: 'hello', token: cfg.token }));
+    sock.send(JSON.stringify({ type: 'hello', token: cfg.token, proto: 2 }));
   };
   sock.onmessage = (ev) => {
     if (gen !== connGen) return;
@@ -178,6 +188,7 @@ chrome.runtime.onConnect.addListener((port) => {
     port,
     tabId,
     frameId,
+    docId: '',
     url: port.sender?.url || '',
     title: '',
     terminals: 0,
@@ -190,6 +201,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (m.type === 'hello') {
       fc.url = String(m.url || fc.url);
       fc.title = String(m.title || '');
+      fc.docId = String(m.documentId || fc.docId || '');
       fc.terminals = Number(m.terminals) || 0;
     } else if (m.type === 'res') {
       const p = fc.pending.get(m.id);

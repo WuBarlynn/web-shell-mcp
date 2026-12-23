@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerTools } from '../../packages/mcp-server/dist/tools.js';
-import { makeFakeShell } from './support/fake-shell.mjs';
+import { runShellCommand } from '../../packages/mcp-server/dist/command/runner.js';
+import { makeDeps, makeFakeShell } from './support/fake-shell.mjs';
+
+const SESSION = 's_testsession';
+const RUN_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
 function setup(shellOpts = {}) {
   const shell = makeFakeShell({ columns: 40, ...shellOpts });
@@ -13,10 +17,11 @@ function setup(shellOpts = {}) {
   };
   const bridge = {
     clientCount: 1,
+    failNext: null,
     async listSessions() {
       return [
         {
-          session: 'c1:0:t1',
+          session: SESSION,
           title: 'Bastion test session',
           url: 'https://bastion.example.com/#/terminal',
           cols: 40,
@@ -25,17 +30,34 @@ function setup(shellOpts = {}) {
           altScreen: shell.state.altScreen,
           visible: true,
           browser: 1,
+          warnings: [],
         },
       ];
     },
     async requestSession(session, method, params) {
       if (method === 'snapshot') return shell.snapshot({ scrollback: !!params.scrollback });
-      if (method === 'input') return shell.send(params.data);
       throw new Error('unexpected method ' + method);
+    },
+    async runCommand(session, opts) {
+      if (bridge.failNext) {
+        const message = bridge.failNext;
+        bridge.failNext = null;
+        throw new Error(message);
+      }
+      const { deps } = makeDeps(shell);
+      return runShellCommand({ ...opts, runId: RUN_ID }, deps);
+    },
+    async sendInput(session, data) {
+      if (bridge.failNext) {
+        const message = bridge.failNext;
+        bridge.failNext = null;
+        throw new Error(message);
+      }
+      return shell.send(data);
     },
   };
   registerTools(server, bridge);
-  return { shell, tools };
+  return { shell, tools, bridge };
 }
 
 const json = (result) => JSON.parse(result.content[0].text);
@@ -47,27 +69,27 @@ test('exactly the five documented tools are registered', () => {
 
 test('run_command returns structured JSON and completes a wrapped marker', async () => {
   const { tools, shell } = setup();
-  const res = await tools.get('run_command')({ session: 'c1:0:t1', command: 'echo hello world' });
+  const res = await tools.get('run_command')({ session: SESSION, command: 'echo hello world' });
   assert.equal(res.isError, undefined);
   const out = json(res);
   assert.equal(out.ok, true);
   assert.equal(out.exit_code, 0);
   assert.equal(out.output, 'hello world');
   assert.equal(out.delivery, 'dispatched');
-  assert.match(out.run_id, /^[0-9a-f]{32}$/);
+  assert.equal(out.run_id, RUN_ID);
   assert.equal(shell.state.sends.length, 1);
 });
 
 test('run_command propagates a split non-zero exit code (R2) through the tool layer', async () => {
   const { tools } = setup({ columns: 43 });
-  const out = json(await tools.get('run_command')({ session: 'c1:0:t1', command: 'exit 123' }));
+  const out = json(await tools.get('run_command')({ session: SESSION, command: 'exit 123' }));
   assert.equal(out.exit_code, 123);
   assert.equal(out.timed_out, false);
 });
 
 test('run_command refuses alt-screen sessions without writing', async () => {
   const { tools, shell } = setup({ altScreen: true });
-  const res = await tools.get('run_command')({ session: 'c1:0:t1', command: 'echo nope' });
+  const res = await tools.get('run_command')({ session: SESSION, command: 'echo nope' });
   assert.equal(res.isError, true);
   assert.equal(json(res).error_code, 'ALT_SCREEN');
   assert.deepEqual(shell.state.sends, []);
@@ -75,7 +97,7 @@ test('run_command refuses alt-screen sessions without writing', async () => {
 
 test('run_command timeout defaults to report (no Ctrl+C)', async () => {
   const { tools, shell } = setup();
-  const res = await tools.get('run_command')({ session: 'c1:0:t1', command: 'hang', timeout_ms: 500 });
+  const res = await tools.get('run_command')({ session: SESSION, command: 'hang', timeout_ms: 500 });
   assert.equal(res.isError, true);
   const out = json(res);
   assert.equal(out.timed_out, true);
@@ -84,43 +106,41 @@ test('run_command timeout defaults to report (no Ctrl+C)', async () => {
   assert.equal(shell.state.interrupts, 0);
 });
 
-test('run_command busy lock rejects a second run and send_input, read_screen stays available', async () => {
+test('run_command honours on_timeout=interrupt', async () => {
   const { tools, shell } = setup();
-  const first = tools.get('run_command')({ session: 'c1:0:t1', command: 'hang', timeout_ms: 500 });
-  // Let the dispatch happen, then probe the session while it is in flight.
-  await new Promise((r) => setTimeout(r, 60));
-  const second = await tools.get('run_command')({ session: 'c1:0:t1', command: 'echo x', timeout_ms: 500 });
-  assert.equal(second.isError, true);
-  assert.match(second.content[0].text, /SESSION_BUSY/);
+  const res = await tools.get('run_command')({ session: SESSION, command: 'hang', timeout_ms: 500, on_timeout: 'interrupt' });
+  const out = json(res);
+  assert.equal(out.timed_out, true);
+  assert.equal(out.interrupted, true);
+  assert.equal(shell.state.interrupts, 1);
+});
 
-  const typed = await tools.get('send_input')({ session: 'c1:0:t1', text: 'x' });
+test('single-writer errors from the bridge are surfaced verbatim', async () => {
+  const { tools, bridge } = setup();
+  bridge.failNext = 'SESSION_BUSY: another client is running a command in this session.';
+  const busy = await tools.get('run_command')({ session: SESSION, command: 'echo x' });
+  assert.equal(busy.isError, true);
+  assert.match(busy.content[0].text, /SESSION_BUSY/);
+
+  bridge.failNext = 'RUN_UNCERTAIN: the previous run ended without a confirmed result.';
+  const typed = await tools.get('send_input')({ session: SESSION, text: 'x' });
   assert.equal(typed.isError, true);
-  assert.match(typed.content[0].text, /SESSION_BUSY/);
-
-  const screen = await tools.get('read_screen')({ session: 'c1:0:t1' });
-  assert.equal(screen.isError, undefined);
-
-  const firstOut = json(await first);
-  assert.equal(firstOut.timed_out, true);
-  assert.equal(shell.state.interrupts, 0);
-  await tools.get('send_input')({ session: 'c1:0:t1', keys: ['ctrl+c'] });
-  const after = json(await tools.get('run_command')({ session: 'c1:0:t1', command: 'echo ok' }));
-  assert.equal(after.output, 'ok');
+  assert.match(typed.content[0].text, /RUN_UNCERTAIN/);
 });
 
 test('named keys: esc works, literal-looking tokens and inherited names are rejected (R7)', async () => {
   const { tools } = setup();
-  const esc = await tools.get('send_input')({ session: 'c1:0:t1', keys: ['esc'] });
+  const esc = await tools.get('send_input')({ session: SESSION, keys: ['esc'] });
   assert.equal(esc.isError, undefined);
 
   for (const bad of [':q', 'constructor', 'toString', 'nope']) {
-    const res = await tools.get('send_input')({ session: 'c1:0:t1', keys: [bad] });
+    const res = await tools.get('send_input')({ session: SESSION, keys: [bad] });
     assert.equal(res.isError, true, `"${bad}" must be rejected`);
     assert.match(res.content[0].text, /unknown key/);
   }
 
   // The documented two-step vim flow: esc, then text ":q" + enter.
-  const quit = await tools.get('send_input')({ session: 'c1:0:t1', text: ':q', keys: ['enter'] });
+  const quit = await tools.get('send_input')({ session: SESSION, text: ':q', keys: ['enter'] });
   assert.equal(quit.isError, undefined);
 });
 
@@ -128,14 +148,14 @@ test('list_sessions and wait_for still behave', async () => {
   const { tools } = setup();
   const list = await tools.get('list_sessions')({});
   assert.equal(list.isError, undefined);
-  assert.match(list.content[0].text, /c1:0:t1/);
+  assert.match(list.content[0].text, new RegExp(SESSION));
   assert.match(list.content[0].text, /Bastion test session/);
 
-  await tools.get('send_input')({ session: 'c1:0:t1', text: 'echo typed', keys: ['enter'] });
-  const wait = json(await tools.get('wait_for')({ session: 'c1:0:t1', pattern: '^typed$', timeout_ms: 1000 }));
+  await tools.get('send_input')({ session: SESSION, text: 'echo typed', keys: ['enter'] });
+  const wait = json(await tools.get('wait_for')({ session: SESSION, pattern: '^typed$', timeout_ms: 1000 }));
   assert.equal(wait.matched, true);
   assert.equal(wait.line, 'typed');
 
-  const miss = json(await tools.get('wait_for')({ session: 'c1:0:t1', pattern: 'NO_SUCH_XYZ', timeout_ms: 200 }));
+  const miss = json(await tools.get('wait_for')({ session: SESSION, pattern: 'NO_SUCH_XYZ', timeout_ms: 200 }));
   assert.equal(miss.timed_out, true);
 });

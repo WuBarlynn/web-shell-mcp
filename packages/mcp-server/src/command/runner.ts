@@ -38,6 +38,8 @@ export interface RunOptions {
   pollMs?: number;
   maxOutputChars?: number;
   maxCommandBytes?: number;
+  /** Called once, right after the keystrokes were accepted for delivery. */
+  onDispatched?: () => void;
 }
 
 export interface RunResult {
@@ -146,6 +148,7 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
     };
   }
   const delivery: Delivery = 'dispatched';
+  opts.onDispatched?.();
 
   const trySnapshot = async (scrollback: boolean, timeoutMs: number): Promise<RunnerSnapshot | null> => {
     try {

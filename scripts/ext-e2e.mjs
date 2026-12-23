@@ -303,14 +303,19 @@ try {
   let chromeErr = '';
   chromeProc.stderr.on('data', (d) => (chromeErr += d));
 
-  const devtoolsPort = await waitFor(() => {
-    try {
-      const t = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n');
-      return { port: Number(t[0]), path: t[1].trim() };
-    } catch {
-      return null;
-    }
-  }, 10000, 'DevToolsActivePort');
+  let devtoolsPort;
+  try {
+    devtoolsPort = await waitFor(() => {
+      try {
+        const t = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n');
+        return { port: Number(t[0]), path: t[1].trim() };
+      } catch {
+        return null;
+      }
+    }, 25000, 'DevToolsActivePort');
+  } catch (e) {
+    throw new Error(String(e) + '\nchrome stderr:\n' + chromeErr.slice(-1500));
+  }
 
   cdp = new WebSocket(`ws://127.0.0.1:${devtoolsPort.port}${devtoolsPort.path}`);
   await new Promise((res, rej) => {
@@ -359,9 +364,13 @@ try {
     const r = await client.callTool({ name: 'list_sessions', arguments: {} });
     return r.isError ? null : r.content[0].text;
   }, 15000, 'terminal discovered by MCP server');
-  const sm = /(c\d+:\d+:\d+:t\d+)/.exec(listText);
+  const firstSession = (text) => {
+    const m = /^(s_[A-Za-z0-9_-]+)$/m.exec(text);
+    return m ? m[1] : null;
+  };
+  const sm = firstSession(listText);
   assert(!!sm && listText.includes('Bastion E2E Terminal') && listText.includes('mode=instance'), 'list_sessions finds the real Chrome tab terminal (instance mode)', listText);
-  const sid = sm[1];
+  const sid = sm;
 
   const run = async (name, args) => (await client.callTool({ name, arguments: args })).content[0].text;
 
@@ -388,6 +397,7 @@ try {
     hangJson
   );
 
+  await run('read_screen', { session: sid }); // clear RUN_UNCERTAIN after the timeout
   const afterJson = JSON.parse(await run('run_command', { session: sid, command: 'echo recovered' }));
   assert(afterJson.exit_code === 0 && afterJson.output === 'recovered', 'session usable after interrupt', afterJson);
 
@@ -407,7 +417,7 @@ try {
       const m = /^\s*url:\s*(\S+)/.exec(lines[i]);
       if (m && m[1].endsWith(urlSuffix) && (!mode || (lines[i + 1] || '').includes('mode=' + mode))) {
         for (let j = i - 1; j >= 0; j--) {
-          const sm = /^(c\d+:\d+:\d+:t\d+)\s*$/.exec(lines[j]);
+          const sm = /^(s_[A-Za-z0-9_-]+)\s*$/.exec(lines[j]);
           if (sm) return sm[1];
         }
       }
@@ -419,7 +429,7 @@ try {
     if (r.isError) return null;
     return findSessionByUrl(r.content[0].text, '/canvas', 'canvas');
   }, 15000, 'canvas terminal discovered by MCP server');
-  assert(/^c\d+:\d+:\d+:t\d+$/.test(csid), 'list_sessions finds canvas terminal (mode=canvas)', csid);
+  assert(/^s_[A-Za-z0-9_-]+$/.test(csid), 'list_sessions finds canvas terminal (mode=canvas)', csid);
 
   const cEcho = JSON.parse(await run('run_command', { session: csid, command: 'echo canvas-full' }));
   assert(cEcho.exit_code === 0 && cEcho.output === 'canvas-full', 'canvas: run_command echo (wrapped sentinel line)', cEcho);
@@ -440,6 +450,7 @@ try {
   const cHangJson = JSON.parse(cHang.content[0].text);
   assert(cHang.isError === true && cHangJson.timed_out === true && cHangJson.interrupted === true, 'canvas: timeout sends Ctrl+C on request', cHangJson);
 
+  await run('read_screen', { session: csid }); // clear RUN_UNCERTAIN after the timeout
   const cAfter = JSON.parse(await run('run_command', { session: csid, command: 'echo recovered' }));
   assert(cAfter.exit_code === 0 && cAfter.output === 'recovered', 'canvas: usable after interrupt', cAfter);
 
