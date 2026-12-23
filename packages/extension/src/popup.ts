@@ -19,9 +19,48 @@
   const siteStateEl = $('site-state');
   const grantEl = $('grant') as HTMLButtonElement;
   const revokeEl = $('revoke') as HTMLButtonElement;
+  const bindingStateEl = $('binding-state');
+  const bindStartEl = $('bind-start') as HTMLButtonElement;
+  const bindClearEl = $('bind-clear') as HTMLButtonElement;
 
   let sitePattern: string | null = null;
   let siteLabel = '';
+  let siteGranted = false;
+  let currentTabId: number | null = null;
+  let currentPrefix = '';
+  let hasBinding = false;
+
+  function updateBindButtons(): void {
+    bindStartEl.disabled = !siteGranted || !currentPrefix;
+    bindClearEl.disabled = !currentPrefix || !hasBinding;
+  }
+
+  function renderBinding(binding: { pathPrefix?: string; input?: boolean } | null, note?: string): void {
+    hasBinding = !!binding;
+    updateBindButtons();
+    if (!currentPrefix) {
+      bindingStateEl.textContent = '当前页面不支持手动绑定（仅 http/https）';
+      return;
+    }
+    if (binding) {
+      bindingStateEl.textContent = `已绑定${binding.input ? ' · 输入框已绑定' : ' · 仅读屏'}（${binding.pathPrefix || currentPrefix}）`;
+    } else {
+      bindingStateEl.textContent = note || '未绑定：点击下方按钮，然后在页面上点选终端输出区域';
+    }
+  }
+
+  function refreshBinding(): void {
+    if (!currentPrefix) {
+      renderBinding(null);
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage({ type: 'bindingStatus', url: currentPrefix }, (r: any) => {
+        if (chrome.runtime.lastError || !r) return;
+        renderBinding(r.binding || null);
+      });
+    } catch {}
+  }
 
   interface PopupTerm {
     id: string;
@@ -101,12 +140,14 @@
   }
 
   function renderSite(granted: boolean | null, note?: string): void {
+    siteGranted = granted === true;
     siteEl.textContent = siteLabel || '当前页面不支持站点授权（仅 http/https）';
     siteEl.title = siteEl.textContent;
     const state = granted === null ? '未授权（不注入任何脚本）' : granted ? '已授权：本页会注入终端钩子' : '未授权（不注入任何脚本）';
     siteStateEl.textContent = note || state;
     grantEl.disabled = !sitePattern || granted === true;
     revokeEl.disabled = !sitePattern || granted !== true;
+    updateBindButtons();
   }
 
   function refreshSite(): void {
@@ -156,14 +197,49 @@
     });
   });
 
+  bindStartEl.addEventListener('click', () => {
+    if (currentTabId == null || !currentPrefix) return;
+    renderBinding(hasBinding ? { pathPrefix: currentPrefix, input: false } : null, '已开始：请在页面上点选终端输出区域（Esc 取消）');
+    try {
+      chrome.runtime.sendMessage({ type: 'startBinding', tabId: currentTabId }, (r: any) => {
+        if (chrome.runtime.lastError || !r) return;
+        if (r.ok) {
+          const rows = r.binding?.rows ? `，${r.binding.rows} 行` : '';
+          renderBinding({ pathPrefix: r.binding?.pathPrefix, input: !!r.binding?.input }, `绑定成功${rows}${r.binding?.input ? '，输入框已绑定' : '，仅读屏'}`);
+        } else {
+          renderBinding(null, '绑定失败：' + (r.error || '未知错误'));
+        }
+        refresh();
+      });
+    } catch {}
+  });
+
+  bindClearEl.addEventListener('click', () => {
+    if (!currentPrefix) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'clearBinding', pathPrefix: currentPrefix }, () => {
+        renderBinding(null, '已清除本站绑定');
+        refresh();
+      });
+    } catch {}
+  });
+
   function refresh(): void {
     try {
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         const t = tabs && tabs[0];
         if (!t) return;
+        currentTabId = t.id ?? null;
+        try {
+          const u = new URL(t.url || '');
+          currentPrefix = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin + u.pathname : '';
+        } catch {
+          currentPrefix = '';
+        }
         pageTitle.textContent = t.title || '(无标题)';
         pageUrl.textContent = t.url || '';
         pageUrl.title = t.url || '';
+        refreshBinding();
       });
     } catch {}
     refreshSite();

@@ -104,7 +104,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'List web terminal sessions',
       description:
-        'List shell terminals (xterm.js) currently present in connected browsers/tabs/iframes, e.g. web bastion host sessions. Call this first to get session ids for the other tools.',
+        'List shell terminals currently present in connected browsers/tabs/iframes, e.g. web bastion host sessions. Supports xterm.js instances, xterm DOM fallbacks, canvas text terminals, hterm screens and manually bound DOM grids. Call this first to get session ids for the other tools.',
       inputSchema: {},
     },
     async () => {
@@ -118,7 +118,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         }
         if (!sessions.length) {
           return text(
-            'A browser is connected, but no xterm.js terminal was found in any open tab/frame. Open a web terminal (bastion) tab and retry.',
+            'A browser is connected, but no terminal was found in any open tab/frame (xterm, canvas, hterm or a manual binding). Open a web terminal (bastion) tab and retry; for pages without a recognizable terminal, use the extension popup to bind the output area manually.',
             true
           );
         }

@@ -1,22 +1,52 @@
 // Runs in the page's MAIN world at document_start. Bundled into a single IIFE
 // by scripts/build-extension.mjs; discovers xterm.js terminals through generic
 // heuristics, reads them, and routes input to them.
+import { domGridRows, domGridSnapshot } from './adapters/dom-grid';
 import { htermRows, htermScreens, htermSnapshot } from './adapters/hterm';
+import { cancelPick, startPick } from './binding/picker';
 import { canvasModels, canvasSnapshot, canvasTerminalModels, canvasTextGrid, installCanvasHooks } from './canvas/model';
 import { elementFor, idFor, pruneDetached } from './discovery/registry';
 import { scanPage } from './discovery/roots';
 import { domRows, refreshTerminal, resolveTerminal, type TermBuffer, type XtermLike } from './discovery/xterm';
 import { keyEv, MAX_INPUT_CHARS, toDomActions } from './input/keys';
-import { syntheticKeyInput } from './input/synthetic';
+import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
 
 (() => {
   const w = window as any;
   if (w.__wsmHookInstalled) return;
   w.__wsmHookInstalled = true;
 
-  function list() {
+  // Manual binding: the user picked an output root and (optionally) an input
+  // field in the popup. Only the exact stored selector is used; there is no
+  // document-wide fallback when it stops matching.
+  function bindingSelector(params: any, kind: 'read' | 'input'): string | null {
+    const sel = params?.binding?.[kind]?.selector;
+    if (typeof sel !== 'string' || !sel || sel.length > 400) return null;
+    return sel;
+  }
+
+  function queryUnique(sel: string | null): HTMLElement | null {
+    if (!sel) return null;
+    try {
+      const found = document.querySelectorAll(sel);
+      if (found.length !== 1) return null;
+      return found[0] instanceof HTMLElement ? (found[0] as HTMLElement) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function boundRootFor(params: any): HTMLElement | null {
+    return queryUnique(bindingSelector(params, 'read'));
+  }
+
+  function list(params: any) {
     const terms: any[] = [];
     const roots = scanPage();
+    const canvasList = canvasTerminalModels();
+    const screenList = htermScreens(roots.screens);
+    const boundRoot = boundRootFor(params);
+    const genericEls: HTMLElement[] = [...roots.xterms, ...roots.screens, ...canvasList.map((m) => m.canvas)];
     for (const el of roots.xterms) {
       const id = idFor(el);
       const term = resolveTerminal(el);
@@ -47,7 +77,7 @@ import { syntheticKeyInput } from './input/synthetic';
       }
       terms.push(info);
     }
-    for (const m of canvasTerminalModels()) {
+    for (const m of canvasList) {
       const el = m.canvas;
       const id = idFor(el);
       const rect = el.getBoundingClientRect();
@@ -64,7 +94,7 @@ import { syntheticKeyInput } from './input/synthetic';
         screen: 'unknown',
       });
     }
-    for (const screen of htermScreens(roots.screens)) {
+    for (const screen of screenList) {
       const id = idFor(screen);
       const rect = screen.getBoundingClientRect();
       const rows = htermRows(screen);
@@ -77,6 +107,22 @@ import { syntheticKeyInput } from './input/synthetic';
         cols,
         rows: rows.length,
         mode: 'hterm',
+        altScreen: false,
+        screen: 'unknown',
+      });
+    }
+    if (boundRoot && !genericEls.some((el) => el === boundRoot || boundRoot.contains(el) || el.contains(boundRoot))) {
+      const id = idFor(boundRoot);
+      const rect = boundRoot.getBoundingClientRect();
+      const rows = domGridRows(boundRoot);
+      terms.push({
+        id,
+        visible: rect.width > 20 && rect.height > 20,
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        cols: rows.reduce((a, r) => Math.max(a, r.length), 0),
+        rows: rows.length,
+        mode: 'dom-grid',
         altScreen: false,
         screen: 'unknown',
       });
@@ -210,6 +256,8 @@ import { syntheticKeyInput } from './input/synthetic';
   function snapshot(params: any) {
     const el = elementFor(String(params.id));
     if (!el || !el.isConnected) throw new Error('terminal not found (page changed or tab navigated?)');
+    const boundRoot = boundRootFor(params);
+    if (boundRoot && el === boundRoot) return domGridSnapshot(el);
     const cm = canvasModels.get(el as HTMLCanvasElement);
     if (cm) return canvasSnapshot(cm);
     if (el.tagName === 'X-SCREEN') return htermSnapshot(el);
@@ -237,6 +285,16 @@ import { syntheticKeyInput } from './input/synthetic';
     if (!data) return { ok: true, mode: 'noop' };
     if (data.length > MAX_INPUT_CHARS) {
       throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+    }
+    const boundRoot = boundRootFor(params);
+    if (boundRoot && el === boundRoot) {
+      const target = queryUnique(bindingSelector(params, 'input'));
+      if (!target) {
+        throw new Error(
+          'INPUT_AMBIGUOUS: this manually bound terminal has no usable input field. Bind one in the extension popup or use read_screen only.'
+        );
+      }
+      return syntheticKeyInputTo(target, data);
     }
     if (canvasModels.has(el as HTMLCanvasElement) && !resolveTerminal(el)) return syntheticKeyInput(el, data);
     if (el.tagName === 'X-SCREEN') return syntheticKeyInput(el, data);
@@ -282,7 +340,14 @@ import { syntheticKeyInput } from './input/synthetic';
   function handle(method: string, params: any): any {
     switch (method) {
       case 'list':
-        return list();
+        return list(params);
+      case 'pick': {
+        const step = params?.step === 'input' ? 'input' : 'root';
+        return startPick(step);
+      }
+      case 'cancelPick':
+        cancelPick();
+        return { ok: true };
       case 'snapshot': {
         const id = String(params?.id ?? '');
         if (!id || id.length > 64) throw new Error('bad terminal id');
@@ -304,13 +369,24 @@ import { syntheticKeyInput } from './input/synthetic';
     if (ev.source !== window) return;
     const d = ev.data;
     if (!d || d.__wsm !== 'req') return;
+    const reply = (result: any, error?: string) => {
+      window.postMessage({ __wsm: 'res', id: d.id, ok: !error, result, error }, '*');
+    };
     let result: any;
-    let error: string | undefined;
     try {
       result = handle(String(d.method), d.params || {});
     } catch (e: any) {
-      error = String(e?.message || e);
+      reply(undefined, String(e?.message || e));
+      return;
     }
-    window.postMessage({ __wsm: 'res', id: d.id, ok: !error, result, error }, '*');
+    if (result && typeof result.then === 'function') {
+      // Long-running requests (pick) resolve later; keep the same reply shape.
+      result.then(
+        (v: any) => reply(v),
+        (e: any) => reply(undefined, String(e?.message || e))
+      );
+      return;
+    }
+    reply(result);
   });
 })();

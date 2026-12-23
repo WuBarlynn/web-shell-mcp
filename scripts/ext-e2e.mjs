@@ -223,6 +223,72 @@ ta.addEventListener('keypress', (e) => {
 draw();
 </script></body></html>`;
 
+const gridHtml = String.raw`<!doctype html><html><head><meta charset="utf-8"><title>Bastion E2E Grid Terminal</title></head><body>
+<div id="grid-panel" class="grid-terminal"><div class="rows"></div></div>
+<div id="decoy-panel">DECOY text must not be read</div>
+<textarea id="grid-sink" class="cursor-input" autocomplete="off" style="position:absolute;left:-9999px;top:0"></textarea>
+<script>
+const rowsEl = document.querySelector('#grid-panel .rows');
+const sink = document.getElementById('grid-sink');
+const PROMPT = '[root@grid ~]# ';
+let lines = ['Welcome to the manually bound grid terminal', 'Last login: Wed Dec 23 10:00:00 2026'];
+let cur = '';
+let hanging = false;
+function render() {
+  rowsEl.textContent = '';
+  const shown = lines.concat([PROMPT + cur]);
+  for (const l of shown) {
+    const d = document.createElement('div');
+    d.className = 'line';
+    d.textContent = l;
+    rowsEl.appendChild(d);
+  }
+}
+function runCmd(cmd) {
+  if (cmd === 'hang') return null;
+  let exit = 0; const o = [];
+  for (const line of cmd.split('\n')) {
+    if (line.startsWith('echo ')) o.push(line.slice(5));
+    else if (line === 'fail') { o.push('boom'); exit = 1; }
+    else if (/^\(exit \d+\)$/.test(line)) exit = Number(line.slice(6, -1));
+    else if (line.trim()) o.push('ran: ' + line);
+  }
+  return { o, exit };
+}
+function parseWrapper(cmd) {
+  const m = /__wsm_[0-9a-f]{8}_p=WSM:([0-9a-f]{32}):; __wsm_[0-9a-f]{8}_c=\$\(printf %s '([A-Za-z0-9+/=]*)' \| base64 -d\)/.exec(cmd);
+  if (!m) return { id: null, real: cmd, decoded: true };
+  try {
+    const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+    return { id: m[1], real: new TextDecoder().decode(bytes), decoded: true };
+  } catch {
+    return { id: m[1], real: '', decoded: false };
+  }
+}
+function exec(cmd) {
+  const w = parseWrapper(cmd);
+  if (!w.decoded) { lines.push('WSM:' + w.id + ':ERR:DECODE!'); render(); return; }
+  const r = runCmd(w.real);
+  if (w.id) lines.push('WSM:' + w.id + ':B!');
+  if (r === null) { hanging = true; return; }
+  for (const l of r.o) lines.push(l);
+  if (w.id) lines.push('WSM:' + w.id + ':E:' + r.exit + '!');
+  render();
+}
+sink.addEventListener('keydown', (e) => {
+  const k = e.which || e.keyCode;
+  if (e.ctrlKey && k === 67) { e.preventDefault(); cur = ''; hanging = false; lines.push('^C'); render(); return; }
+  if (k === 13) { e.preventDefault(); const cmd = cur; cur = ''; lines.push(PROMPT + cmd); exec(cmd); return; }
+  if (k === 8) { e.preventDefault(); if (cur) { cur = cur.slice(0, -1); render(); } return; }
+});
+sink.addEventListener('keypress', (e) => {
+  if (e.ctrlKey) return;
+  const ch = String.fromCharCode(e.which || e.charCode || e.keyCode);
+  if (ch >= ' ') { cur += ch; render(); }
+});
+render();
+</script></body></html>`;
+
 const files = {
   '/xterm.js': path.join(root, 'node_modules/@xterm/xterm/lib/xterm.js'),
   '/xterm.css': path.join(root, 'node_modules/@xterm/xterm/css/xterm.css'),
@@ -235,6 +301,9 @@ const server = http.createServer((req, res) => {
   } else if (url === '/canvas') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(canvasHtml);
+  } else if (url === '/grid') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(gridHtml);
   } else if (files[url]) {
     res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'application/javascript' });
     res.end(fs.readFileSync(files[url]));
@@ -371,6 +440,12 @@ try {
   const setRes = await evalOpt(`chrome.storage.local.set({ port: ${cfg.port}, token: ${JSON.stringify(cfg.token)} }).then(() => 'stored')`);
   assert(setRes === 'stored', 'extension storage paired via options page (extension id ' + extId.slice(0, 8) + '…)');
 
+  const gridUrl = pageUrl + 'grid';
+  const bindingRes = await evalOpt(
+    `chrome.storage.local.set({ bindings: [{ version: 1, origin: ${JSON.stringify(new URL(gridUrl).origin)}, pathPrefix: ${JSON.stringify(gridUrl)}, read: { selector: 'div#grid-panel' }, input: { selector: 'textarea#grid-sink' }, createdAt: Date.now() }] }).then(() => 'stored')`
+  );
+  assert(bindingRes === 'stored', 'manual binding stored via options page');
+
   const xtermTarget = await cdpSend('Target.createTarget', { url: pageUrl });
 
   const listText = await waitFor(async () => {
@@ -479,6 +554,29 @@ try {
     cScreen
   );
 
+  // ---------- manually bound DOM-grid terminal tab ----------
+  await cdpSend('Target.createTarget', { url: gridUrl });
+  const gsid = await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError) return null;
+    return findSessionByUrl(r.content[0].text, '/grid', 'dom-grid');
+  }, 15000, 'bound grid terminal discovered by MCP server');
+  assert(/^s_[A-Za-z0-9_-]+$/.test(gsid), 'list_sessions finds manually bound dom-grid terminal', gsid);
+
+  const gScreen = await run('read_screen', { session: gsid });
+  assert(
+    gScreen.includes('mode=dom-grid') && gScreen.includes('screen=unknown') && gScreen.includes('[root@grid ~]#') && !gScreen.includes('DECOY'),
+    'dom-grid read_screen returns only the bound rows',
+    gScreen
+  );
+
+  const gEcho = JSON.parse(await run('run_command', { session: gsid, command: 'echo grid-full' }));
+  assert(gEcho.exit_code === 0 && gEcho.output === 'grid-full', 'dom-grid run_command through bound input', gEcho);
+
+  await run('send_input', { session: gsid, text: 'typed-grid', keys: ['enter'] });
+  const gWait = JSON.parse(await run('wait_for', { session: gsid, pattern: 'typed-grid', timeout_ms: 3000 }));
+  assert(gWait.matched === true && /typed-grid/.test(gWait.line || ''), 'dom-grid wait_for sees typed output', gWait);
+
   // ---------- extension popup (toolbar action) ----------
   const att2 = await cdpSend('Target.attachToTarget', { targetId: xtermTarget.targetId, flatten: true });
   const evalPage = async (expression) => {
@@ -515,8 +613,14 @@ try {
   assert(/已连接 127\.0\.0\.1:/.test(popupText), 'popup shows bridge connection status', popupText.slice(0, 200));
   assert(/instance/.test(popupText) && /80×24/.test(popupText) && /Bastion E2E Terminal/.test(popupText), 'popup lists xterm terminal (mode/dims/title)', popupText.slice(0, 700));
   assert(/canvas/.test(popupText) && /Bastion E2E Canvas Terminal/.test(popupText), 'popup lists canvas terminal', popupText.slice(0, 700));
+  const popupGrid = await waitFor(async () => {
+    const t = await evalPopup(`document.body.innerText`);
+    return t && t.includes('dom-grid') ? t : null;
+  }, 8000, 'popup shows the bound dom-grid terminal');
+  assert(/Bastion E2E Grid Terminal/.test(popupGrid), 'popup lists manually bound terminal', popupGrid.slice(0, 700));
   assert(/当前页面/.test(popupText) && /探测到的终端/.test(popupText) && /设置/.test(popupText), 'popup shows page info, terminals section and settings', popupText.slice(0, 300));
   assert(/站点授权/.test(popupText) && /授权本站点/.test(popupText), 'popup shows the site authorization section', popupText.slice(0, 300));
+  assert(/手动绑定/.test(popupText) && /点选终端区域/.test(popupText), 'popup shows the manual binding section', popupText.slice(0, 400));
   const prefill = await evalPopup(
     `(() => { const p = document.getElementById('port'); const t = document.getElementById('token'); return { port: p && p.value, tokenLen: t && t.value ? t.value.length : 0 }; })()`
   );

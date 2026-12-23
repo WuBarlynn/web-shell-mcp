@@ -92,13 +92,33 @@ export function syntheticKeyInput(el: HTMLElement, data: string) {
   if (data.length > MAX_INPUT_CHARS) {
     throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
   }
-  const target = findCanvasKeyTarget(el);
+  return syntheticKeyInputTo(findCanvasKeyTarget(el), data);
+}
+
+/** True when the element is a field that may receive synthesized text. */
+export function isTextInputTarget(target: HTMLElement): boolean {
+  const type = (target.getAttribute('type') || '').toLowerCase();
+  const blocked = () => (target as any).disabled || (target as any).readOnly || target.getAttribute('aria-hidden') === 'true';
   try {
-    target.focus({ preventScroll: true });
-  } catch {}
-  try {
-    target.dispatchEvent(new FocusEvent('focus'));
-  } catch {}
+    if (target instanceof HTMLInputElement) {
+      return (!type || ['text', 'search', 'tel', 'url', 'email'].includes(type)) && !blocked();
+    }
+    if (target instanceof HTMLTextAreaElement) return !blocked();
+  } catch {
+    return false;
+  }
+  return target.isContentEditable && !blocked();
+}
+
+/**
+ * Send the data to one explicitly bound field (manual binding). The field is
+ * validated here: a password box, hidden node, disabled or read-only control
+ * must never receive synthesized keystrokes.
+ */
+export function syntheticKeyInputTo(target: HTMLElement, data: string) {
+  if (data.length > MAX_INPUT_CHARS) {
+    throw new Error(`INPUT_TOO_LARGE: refusing to synthesize more than ${MAX_INPUT_CHARS} characters in one call.`);
+  }
   const isField = (() => {
     try {
       return target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
@@ -106,6 +126,17 @@ export function syntheticKeyInput(el: HTMLElement, data: string) {
       return false;
     }
   })();
+  if (!isTextInputTarget(target)) {
+    throw new Error(
+      'INPUT_AMBIGUOUS: the bound input field cannot accept text (hidden, disabled, read-only or password). Bind another field in the extension popup.'
+    );
+  }
+  try {
+    target.focus({ preventScroll: true });
+  } catch {}
+  try {
+    target.dispatchEvent(new FocusEvent('focus'));
+  } catch {}
   for (const a of toDomActions(data)) {
     if (a.kind === 'text') {
       for (const ch of Array.from(a.data)) {

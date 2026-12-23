@@ -10,8 +10,9 @@
 | xterm.js（实例不可达） | 同上的少数打包方式 / 非标准渲染 | `.xterm-rows` / 无障碍树 DOM 抓屏 + 合成 xterm 内部事件 | `dom` |
 | 自研 Canvas2D 终端 | 云桌面类平台（如 xcloud 等，SSH 以 `fillText` 逐字符画布渲染，私有 WebSocket 协议） | hook `fillText/clearRect/fillRect/drawImage/putImageData` 重建文本网格（含 CJK 宽字符、drawImage 滚动复制） | `canvas` |
 | hterm | Chromium Secure Shell 系、部分嵌入 hterm 的堡垒机 | 扫描 `<x-screen>`/`<x-row>`（含 shadow DOM） | `hterm` |
+| 手动绑定 DOM 网格 | 无标准终端组件、用普通 DOM 显示文本的自研/封闭页面 | 弹窗触发后在页面上点选输出区与输入框，保存受限结构选择器，按块级元素还原行 | `dom-grid` |
 
-输入同理：xterm 实例走 `coreService.triggerDataEvent`；canvas/hterm 向页面自己的隐藏 textarea 合成 `keydown/keypress/keyup`（带 `keyCode/which/charCode`，遵循 `preventDefault` 语义），并自动定位焦点元素/隐藏输入框。
+输入同理：xterm 实例走 `coreService.triggerDataEvent`；canvas/hterm 向页面自己的隐藏 textarea 合成 `keydown/keypress/keyup`（带 `keyCode/which/charCode`，遵循 `preventDefault` 语义），并自动定位焦点元素/隐藏输入框；手动绑定只向用户点选的输入框发键。
 
 ## 架构
 
@@ -25,7 +26,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
                          │ window.postMessage
                  Chrome 扩展 page-hook（MAIN world）
                          │
-      xterm.js 实例 / xterm DOM / Canvas2D 文本模型 / hterm <x-screen>
+      xterm.js 实例 / xterm DOM / Canvas2D 文本模型 / hterm <x-screen> / 手动绑定 DOM 网格
 ```
 
 - **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
@@ -47,10 +48,28 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 - 顶部：状态点（绿=已连上 MCP server、黄=已配置等待 server、红=未配对）+ 状态文字 + 刷新按钮
 - 当前页面：当前标签页标题与 URL、已注入的页面框架数、探测到的终端总数
-- 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm`）、终端 id、`cols×rows`、`alt`/`hidden` 标记
+- 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm` / `dom-grid`）、终端 id、`cols×rows`、`alt`/`hidden` 标记
+- 手动绑定：点「点选终端区域」后在页面上点输出区（Esc 取消），再点输入框（Esc 跳过）。绑定后该页面会出现 `dom-grid` 终端；只保存结构选择器与页面路径，不保存终端文本
 - 设置：直接在弹窗里填端口和 Token（同 `~/.web-shell-mcp/config.json`）点保存，扩展立刻重连；底部「选项页 ↗」打开完整选项页
 
 页面本身不做任何 UI 注入。
+
+## 手动绑定（无标准终端组件）
+
+页面没有 xterm/canvas/hterm 可识别组件、但确实用普通 DOM 渲染终端时，用弹窗手动绑定，不需要写规则或自定义 JS：
+
+1. 先授权站点并刷新页面；打开弹窗，在「手动绑定」里点「点选终端区域」。
+2. 页面上出现提示条；点击终端输出区域（点击某一行会自动扩展到包含多行的面板），Esc 取消。
+3. 接着点击终端的输入框（如隐藏 textarea），Esc 跳过输入框（只读屏）。
+4. 重新打开弹窗可看到绑定状态；`list_sessions` 会出现 `mode=dom-grid` 的会话，`read_screen` / `send_input` / `run_command` 与其它模式一致。
+
+约束与隐私：
+
+- 只读当前 DOM 已渲染的文本行（块级元素分行、保留行内空格与空行），没有 scrollback、光标和备用屏状态；已知状态报 `screen=unknown`，不猜。
+- 选择器最多 8 层、400 字符，只允许标签名、稳定 id/类名、`data-testid` 与 `:nth-of-type`；含长数字/哈希的 id 与类名会被剔除。匹配数不为 1 时拒绝绑定和读取，不会退化成全页猜测。
+- 输入只发往已绑定的输入框；未绑定输入框时 `send_input` / `run_command` 返回 `INPUT_AMBIGUOUS`，不会按键到页面上的搜索框、登录框等其它控件。
+- 绑定按站点来源 + 页面路径保存（`chrome.storage.local`），页面路径变化后视为未绑定，需要重新点选；撤销站点授权时一并删除该来源的绑定。
+- 只保存选择器、来源路径和时间，不保存任何终端文本或页面内容。
 
 ## 安装
 

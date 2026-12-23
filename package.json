@@ -1,6 +1,6 @@
 {
   "name": "web-shell-mcp-workspace",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "private": true,
   "license": "MIT",
   "workspaces": [
@@ -13,8 +13,9 @@
     "smoke": "node scripts/smoke.mjs",
     "e2e:page": "node scripts/xterm-e2e.mjs",
     "e2e:canvas": "node scripts/canvas-e2e.mjs",
+    "e2e:grid": "node scripts/dom-grid-e2e.mjs",
     "e2e:ext": "node scripts/ext-e2e.mjs",
-    "test": "npm run build && node --test tests/unit/*.test.mjs && npm run smoke && npm run e2e:page && npm run e2e:canvas && npm run e2e:ext"
+    "test": "npm run build && node --test tests/unit/*.test.mjs && npm run smoke && npm run e2e:page && npm run e2e:canvas && npm run e2e:grid && npm run e2e:ext"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",

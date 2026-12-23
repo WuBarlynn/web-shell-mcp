@@ -77,7 +77,7 @@
         return;
       }
       if (!msg || msg.type !== 'req') return;
-      const timeout = msg.method === 'snapshot' ? 2000 : 8000;
+      const timeout = msg.method === 'snapshot' ? 2000 : msg.method === 'pick' ? 180000 : msg.method === 'cancelPick' ? 3000 : 8000;
       callMain(String(msg.method), msg.params || {}, timeout).then(
         (result) => {
           try {
