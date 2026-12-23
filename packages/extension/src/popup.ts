@@ -70,6 +70,7 @@
     rows: number;
     altScreen: boolean;
     visible: boolean;
+    confirmed?: boolean;
   }
   interface PopupFrame {
     tabId: number;
@@ -134,6 +135,40 @@
         row.append(el('span', 'tag ' + term.mode, term.mode), el('span', 'tid', term.id), el('span', 'dims', term.cols && term.rows ? `${term.cols}×${term.rows}` : '?'));
         if (term.altScreen) row.appendChild(el('span', 'flag', 'alt'));
         if (!term.visible) row.appendChild(el('span', 'flag dim', 'hidden'));
+        if (term.confirmed) {
+          const ok = el('span', 'flag ok', '已确认');
+          ok.title = '该终端已被用户确认为可执行命令的目标';
+          row.appendChild(ok);
+        } else {
+          const btn = el('button', 'flag', '确认可写') as HTMLButtonElement;
+          btn.type = 'button';
+          btn.title = '确认这个终端当前是可执行命令的普通 shell；确认只对当前文档和目标代次有效';
+          btn.addEventListener('click', () => {
+            btn.disabled = true;
+            btn.textContent = '确认中…';
+            try {
+              chrome.runtime.sendMessage(
+                { type: 'confirmTerminal', tabId: f.tabId, frameId: f.frameId, terminalId: term.id },
+                (r: any) => {
+                  if (chrome.runtime.lastError || !r || !r.ok) {
+                    btn.disabled = false;
+                    btn.textContent = '确认可写';
+                    btn.title = (r && r.error) || '确认失败';
+                    return;
+                  }
+                  btn.textContent = '已确认';
+                  btn.className = 'flag ok';
+                  btn.disabled = true;
+                  refresh();
+                }
+              );
+            } catch {
+              btn.disabled = false;
+              btn.textContent = '确认可写';
+            }
+          });
+          row.appendChild(btn);
+        }
         card.appendChild(row);
       }
       termList.appendChild(card);

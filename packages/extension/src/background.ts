@@ -319,6 +319,7 @@ async function handleReq(m: { id: string; method: string; params: any }): Promis
               altScreen: !!t.altScreen,
               screen: String(t.screen || 'unknown'),
               visible: !!t.visible,
+              confirmed: !!t.confirmed,
             }));
           } catch {
             return [];
@@ -518,7 +519,7 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
             frameId: fc.frameId,
             url: r?.url || fc.url,
             title: r?.title || fc.title,
-            terminals: Array.isArray(r?.terminals) ? r.terminals : [],
+            terminals: Array.isArray(r?.terminals) ? r.terminals.map((t: any) => ({ ...t, confirmed: !!t.confirmed })) : [],
           };
         } catch {
           return { tabId: fc.tabId, frameId: fc.frameId, url: fc.url, title: fc.title, terminals: [] };
@@ -561,6 +562,34 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
       ok: true,
       binding: b ? { pathPrefix: b.pathPrefix, input: !!b.input, createdAt: b.createdAt } : null,
     });
+    return true;
+  }
+  if (msg?.type === 'confirmTerminal') {
+    const tabId = Number(msg.tabId);
+    const frameId = Number(msg.frameId);
+    const terminalId = String(msg.terminalId || '');
+    const fc = frames.get(`${tabId}:${frameId}`);
+    if (!fc || !fc.ready || !fc.docId) {
+      sendResponse({ ok: false, error: 'STALE_SESSION: the frame is not ready; reload the page and retry.' });
+      return true;
+    }
+    const bp = bindingParamsFor(fc);
+    void frameRpc(fc, 'confirm', { ...(bp ? { binding: bp } : {}), id: terminalId }, 5000).then(
+      (r: any) => {
+        if (!r?.confirmed) {
+          sendResponse({ ok: false, error: 'the terminal did not confirm the target' });
+          return;
+        }
+        // Tell the owner immediately; the next listing also carries confirmed.
+        try {
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'confirm', key: `${fc.tabId}:${fc.frameId}:${fc.docId}:${terminalId}` }));
+          }
+        } catch {}
+        sendResponse({ ok: true, confirmed: true });
+      },
+      (e: any) => sendResponse({ ok: false, error: String(e?.message || e) })
+    );
     return true;
   }
   return false;

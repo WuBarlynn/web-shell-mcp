@@ -255,6 +255,13 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     const listSwap = async () => (await rpc('list')).result.terminals.find((x) => x.cols === 40 && x.rows === 5);
     const swap1 = await listSwap();
     const oldSwapId = swap1 && swap1.id;
+    const confirmOld = await rpc('confirm', { id: oldSwapId });
+    const swap1b = await listSwap();
+    log(
+      'R05 confirmation is reported for the exact current handle',
+      confirmOld.ok === true && confirmOld.result.confirmed === true && swap1b.confirmed === true,
+      { confirmOld, swap1b }
+    );
     // A loses the element and becomes unusable; B claims the same node.
     termA.element = null;
     termA.buffer = undefined;
@@ -264,6 +271,7 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
     const oldSwapInput = await rpc('input', { id: oldSwapId, data: 'should-not-reach-B' });
     const swap2 = await listSwap();
     const newSwapId = swap2 && swap2.id;
+    const reconfirmOld = await rpc('confirm', { id: oldSwapId });
     const newSwapInput = await rpc('input', { id: newSwapId, data: 'hello-B' });
     const newSwapSnap = await rpc('snapshot', { id: newSwapId, scrollback: false });
     log(
@@ -281,6 +289,14 @@ function log(name, pass, detail) { out.push({ name, pass: !!pass, detail: pass ?
         swapState.writes[0].label === 'B' &&
         swapState.writes[0].data === 'hello-B',
       { oldSwapId, newSwapId, oldSwapSnap, oldSwapInput, newSwapInput, newSwapSnap: newSwapSnap.result, writes: swapState.writes }
+    );
+    log(
+      'R05 a replacement instance does not inherit confirmation',
+      swap2 &&
+        swap2.confirmed === false &&
+        reconfirmOld.ok === false &&
+        /STALE_SESSION/.test(reconfirmOld.error || ''),
+      { swap2, reconfirmOld }
     );
 
     // R03: a channel that throws after being invoked must not fall through to a

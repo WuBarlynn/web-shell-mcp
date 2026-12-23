@@ -116,12 +116,14 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     session: string,
     opts: { scrollback: boolean; view?: 'viewport' | 'tail' | 'history' },
     timeoutMs = 5000,
+    verify = false,
   ): Promise<Snap> =>
     (await bridge.requestSession(
       session,
       'snapshot',
       { scrollback: opts.scrollback, ...(opts.view ? { view: opts.view } : {}) },
       timeoutMs,
+      verify,
     )) as Snap;
 
   server.registerTool(
@@ -129,7 +131,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'List web terminal sessions',
       description:
-        'List shell terminals currently present in connected browsers/tabs/iframes, e.g. web bastion host sessions. Supports xterm.js instances, xterm DOM fallbacks, canvas text terminals, hterm screens and manually bound DOM grids. Call this first to get session ids for the other tools.',
+        'List shell terminals currently present in connected browsers/tabs/iframes, e.g. web bastion host sessions. Supports xterm.js instances, xterm DOM fallbacks, canvas text terminals, hterm screens and manually bound DOM grids. Call this first to get session ids for the other tools. Each terminal reports confirmed=true only after the user confirmed it as a ready shell in the extension popup; run_command requires that confirmation.',
       inputSchema: {},
     },
     async () => {
@@ -149,7 +151,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         }
         const lines = sessions.map(
           (s) =>
-            `${s.session}\n  title: ${s.title || '(none)'}\n  url: ${s.url}\n  ${s.cols}x${s.rows}  mode=${s.mode}  screen=${s.screen}  alt_screen=${s.altScreen}${s.visible ? '' : '  (hidden/zero-size)'}${s.warnings?.length ? `\n  warnings: ${s.warnings.join(', ')}` : ''}`
+            `${s.session}\n  title: ${s.title || '(none)'}\n  url: ${s.url}\n  ${s.cols}x${s.rows}  mode=${s.mode}  screen=${s.screen}  alt_screen=${s.altScreen}  confirmed=${s.confirmed ? 'true' : 'false'}${s.visible ? '' : '  (hidden/zero-size)'}${s.warnings?.length ? `\n  warnings: ${s.warnings.join(', ')}` : ''}`
         );
         return text(`${sessions.length} terminal(s):\n\n${lines.join('\n')}\n\nUse read_screen / run_command / send_input / wait_for with one of these session ids.`);
       } catch (e: any) {
@@ -195,7 +197,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         }
         const view = args.view;
         const includeScrollback = view ? view === 'history' : !!args.scrollback;
-        const s = await snap(args.session, { scrollback: includeScrollback, view });
+        const s = await snap(args.session, { scrollback: includeScrollback, view }, 5000, true);
         const maxLines = args.max_lines && args.max_lines > 0 ? args.max_lines : 0;
         const maxBytes = args.max_bytes && args.max_bytes > 0 ? args.max_bytes : 0;
         let body = s.text;
@@ -229,7 +231,8 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
     {
       title: 'Run shell command',
       description:
-        'Run a shell command in the session and return a JSON result: {run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}. ' +
+        'Run a shell command in the session and return a JSON result: {run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}. ' +
+        'The target must be confirmed as a ready shell in the extension popup first; otherwise SHELL_UNCONFIRMED is returned. ' +
         'The command is base64-encoded into a one-line wrapper that prints explicit BEGIN/END markers, so multi-line commands, quotes and UTF-8 output are captured reliably. ' +
         'profile="posix" (default) needs a POSIX shell with base64 (bash/sh/dash/ash/zsh); profile="powershell" targets PowerShell 7 or Windows PowerShell 5.1 and additionally reports succeeded ($?) while exit_code stays null for cmdlet-only runs. ' +
         'The session must be at a normal prompt: alt_screen=true (vim/less/top) is refused. ' +

@@ -44,6 +44,16 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
     throw new Error('STALE_SESSION: ' + message);
   }
 
+  // Per-handle manual confirmation that this target is a ready shell. It is
+  // scoped to the exact registration id, so an instance swap, remount, mode
+  // change or re-binding can never inherit an earlier confirmation.
+  const confirmed = new Set<string>();
+
+  function invalidateHandle(id: string): void {
+    confirmed.delete(id);
+    invalidate(id);
+  }
+
   function identityEqual(a: TerminalIdentity, b: TerminalIdentity): boolean {
     return a.mode === b.mode && a.instance === b.instance && (a.binding ?? null) === (b.binding ?? null);
   }
@@ -73,12 +83,12 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       throw new Error('terminal not found (page changed or tab navigated?)');
     }
     if (!reg.el.isConnected) {
-      invalidate(id);
+      invalidateHandle(id);
       stale('the terminal left the document; call list_sessions again.');
     }
     const identity = currentIdentity(reg, params);
     if (!identity || !identityEqual(identity, reg.identity)) {
-      invalidate(id);
+      invalidateHandle(id);
       stale('the terminal instance, render mode or manual binding changed; call list_sessions again.');
     }
     return { el: reg.el, identity, term: identity.mode === 'instance' ? (identity.instance as XtermLike) : null };
@@ -98,6 +108,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       const rect = el.getBoundingClientRect();
       const info: any = {
         id,
+        confirmed: confirmed.has(id),
         visible: rect.width > 20 && rect.height > 20,
         width: Math.round(rect.width),
         height: Math.round(rect.height),
@@ -129,6 +140,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       const g = canvasTextGrid(m);
       terms.push({
         id,
+        confirmed: confirmed.has(id),
         visible: rect.width > 20 && rect.height > 20,
         width: Math.round(rect.width),
         height: Math.round(rect.height),
@@ -146,6 +158,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       const cols = rows.reduce((a, r) => Math.max(a, r.length), 0);
       terms.push({
         id,
+        confirmed: confirmed.has(id),
         visible: rect.width > 20 && rect.height > 20,
         width: Math.round(rect.width),
         height: Math.round(rect.height),
@@ -162,6 +175,7 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       const rows = domGridRows(boundRoot);
       terms.push({
         id,
+        confirmed: confirmed.has(id),
         visible: rect.width > 20 && rect.height > 20,
         width: Math.round(rect.width),
         height: Math.round(rect.height),
@@ -173,6 +187,9 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       });
     }
     pruneDetached();
+    for (const id of Array.from(confirmed)) {
+      if (!registrationFor(id)) confirmed.delete(id);
+    }
     return { url: location.href, title: document.title, terminals: terms };
   }
 
@@ -406,6 +423,15 @@ import { syntheticKeyInput, syntheticKeyInputTo } from './input/synthetic';
       case 'cancelPick':
         cancelPick();
         return { ok: true };
+      case 'confirm': {
+        const id = String(params?.id ?? '');
+        if (!id || id.length > 64) throw new Error('bad terminal id');
+        // requireHandle validates that the caller is confirming the exact
+        // target that is registered right now, not a replacement.
+        requireHandle(id, params);
+        confirmed.add(id);
+        return { ok: true, confirmed: true };
+      }
       case 'snapshot': {
         const id = String(params?.id ?? '');
         if (!id || id.length > 64) throw new Error('bad terminal id');

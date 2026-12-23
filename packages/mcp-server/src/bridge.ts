@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
-import { runShellCommand, type RunOptions, type RunResult, type RunnerSnapshot } from './command/runner.js';
+import { runShellCommand, preSendErrorCode, type RunOptions, type RunResult, type RunnerSnapshot } from './command/runner.js';
 import { newRunId } from './command/marker.js';
 import { redactTitle, redactUrl } from './redact.js';
 import {
@@ -22,6 +22,8 @@ export interface SessionInfo {
   /** normal | alternate for xterm instances; unknown when the renderer cannot tell. */
   screen: string;
   visible: boolean;
+  /** The user explicitly confirmed this target as a ready shell. */
+  confirmed: boolean;
   browser: number;
   warnings: string[];
 }
@@ -95,6 +97,10 @@ export class Bridge {
   private registry = new SessionRegistry();
   private locks = new Map<string, SessionLock>();
   private uncertain = new Set<string>();
+  // Targets the user explicitly confirmed as a ready shell in the extension
+  // popup. Scoped to the full target (including document and terminal id), so
+  // navigation or an instance replacement cannot inherit a confirmation.
+  private confirmed = new Set<string>();
 
   // proxy-mode state
   private proxyMode = false;
@@ -244,6 +250,13 @@ export class Bridge {
         clearTimeout(p.timer);
         if (m.ok) p.resolve(m.result);
         else p.reject(new Error(String(m.error || 'browser error')));
+      } else if (m?.type === 'confirm') {
+        // Only an authenticated browser may confirm one of its own terminals.
+        const cid = this.clients.get(ws);
+        if (cid === undefined) return;
+        const parsed = parseBrowserKey(String(m.key || ''));
+        if (!parsed) return;
+        this.confirmTarget({ clientId: cid, ...parsed });
       } else if (m?.type === 'fwd') {
         // Only proxy peers may forward tool calls to the owner.
         if (!this.peerIds.has(ws)) {
@@ -267,6 +280,18 @@ export class Bridge {
         this.clientProto.delete(cid);
         // Handles for a browser that is gone must not resolve again.
         this.registry.invalidateClient(cid);
+        // Locks and uncertain records belong to this browser connection; a
+        // reconnect must not inherit them.
+        const prefix = `${cid}:`;
+        for (const key of Array.from(this.locks.keys())) {
+          if (key.startsWith(prefix)) this.locks.delete(key);
+        }
+        for (const key of Array.from(this.uncertain)) {
+          if (key.startsWith(prefix)) this.uncertain.delete(key);
+        }
+        for (const key of Array.from(this.confirmed)) {
+          if (key.startsWith(prefix)) this.confirmed.delete(key);
+        }
       }
       // Requests written to this socket can never be answered now; reject them
       // immediately instead of waiting for their individual timeouts. Ids are
@@ -287,7 +312,13 @@ export class Bridge {
       if (m.method === 'listSessions') {
         result = { sessions: await this.listSessions(), clients: this.clients.size };
       } else if (m.method === 'requestSession') {
-        result = await this.requestSession(String(m.params?.session), String(m.params?.method), m.params?.params, Number(m.params?.timeoutMs) || 5000);
+        // Forwarded peers may only read; writes must use the dedicated
+        // runCommand/sendInput methods so they pass through the owner lease.
+        const method = String(m.params?.method);
+        if (method !== 'snapshot' && method !== 'list') {
+          throw new Error('PROXY_READ_ONLY: only screen reads may be forwarded through requestSession.');
+        }
+        result = await this.requestSession(String(m.params?.session), method, m.params?.params, Number(m.params?.timeoutMs) || 5000, !!m.params?.verify);
       } else if (m.method === 'runCommand') {
         result = await this.runCommand(String(m.params?.session), m.params?.opts || {}, this.callerIdFor(ws));
       } else if (m.method === 'sendInput') {
@@ -440,6 +471,17 @@ export class Bridge {
     });
   }
 
+  private confirmTarget(target: SessionTarget): void {
+    const key = targetKey(target);
+    this.confirmed.delete(key);
+    this.confirmed.add(key);
+    while (this.confirmed.size > 512) {
+      const oldest = this.confirmed.keys().next().value;
+      if (oldest === undefined) break;
+      this.confirmed.delete(oldest);
+    }
+  }
+
   async listSessions(): Promise<SessionInfo[]> {
     if (this.proxyMode) {
       if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
@@ -463,7 +505,12 @@ export class Bridge {
             const parsed = parseBrowserKey(String(s?.key || ''));
             if (!parsed) continue;
             const target: SessionTarget = { clientId, ...parsed };
-            seen.add(targetKey(target));
+            const key = targetKey(target);
+            seen.add(key);
+            // The page hook owns the confirmation state per terminal identity;
+            // a listing refreshes it and drops confirmations that disappeared.
+            if (s.confirmed === true) this.confirmTarget(target);
+            else this.confirmed.delete(key);
             rows.push({
               target,
               info: {
@@ -476,6 +523,7 @@ export class Bridge {
                 altScreen: !!s.altScreen,
                 screen: String(s.screen || 'unknown'),
                 visible: !!s.visible,
+                confirmed: this.confirmed.has(key),
                 browser: clientId,
                 warnings: proto < 2 ? ['EXTENSION_OUTDATED'] : [],
               },
@@ -488,7 +536,12 @@ export class Bridge {
       })
     );
     for (const [clientId, seen] of seenByClient) {
-      if (listed.has(clientId)) this.registry.retainClient(clientId, seen);
+      if (!listed.has(clientId)) continue;
+      this.registry.retainClient(clientId, seen);
+      const prefix = `${clientId}:`;
+      for (const key of Array.from(this.confirmed)) {
+        if (key.startsWith(prefix) && !seen.has(key)) this.confirmed.delete(key);
+      }
     }
     rows.sort(
       (a, b) =>
@@ -508,16 +561,22 @@ export class Bridge {
     return ws;
   }
 
-  async requestSession(session: string, method: string, params: any, timeoutMs = 5000): Promise<any> {
+  async requestSession(session: string, method: string, params: any, timeoutMs = 5000, verify = false): Promise<any> {
     if (this.proxyMode) {
+      // A proxy may only read. Writes have dedicated owner-side methods so a
+      // generic forwarded request cannot become a second write path.
+      if (method !== 'snapshot' && method !== 'list') {
+        throw new Error('PROXY_READ_ONLY: only screen reads may be forwarded through requestSession.');
+      }
       if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
-      return this.fwd('requestSession', { session, method, params, timeoutMs }, timeoutMs + 3000);
+      return this.fwd('requestSession', { session, method, params, timeoutMs, verify }, timeoutMs + 3000);
     }
     const target = this.registry.resolve(session);
     const ws = this.browserFor(target);
     const result = await this.request(ws, method, { ...params, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, timeoutMs);
-    // Only a successful screen read counts as verification after an uncertain run.
-    if (method === 'snapshot') this.uncertain.delete(targetKey(target));
+    // Only an explicit read_screen verification clears the uncertain state.
+    // wait_for, listings, diagnostics and passive snapshots must not.
+    if (method === 'snapshot' && verify) this.uncertain.delete(targetKey(target));
     return result;
   }
 
@@ -543,9 +602,9 @@ export class Bridge {
     }
   }
 
-  private acquire(target: SessionTarget, runId: string, callerId: number, timeoutMs: number): void {
+  private acquire(target: SessionTarget, runId: string, callerId: number, timeoutMs: number, isInterrupt = false): void {
     const key = targetKey(target);
-    this.checkWritable(target, false);
+    this.checkWritable(target, isInterrupt);
     this.locks.set(key, {
       runId,
       callerId,
@@ -572,10 +631,16 @@ export class Bridge {
     }
     const target = this.registry.resolve(session);
     const runId = opts.runId ?? newRunId();
-    this.acquire(target, runId, callerId, Math.max(1, opts.timeoutMs || 30000));
-    const ws = this.browserFor(target);
-    const key = wireKey(target, this.clientProto.get(target.clientId) ?? 1);
+    const timeoutMs = Math.max(1, opts.timeoutMs || 30000);
+    if (!this.confirmed.has(targetKey(target))) {
+      throw new Error(
+        'SHELL_UNCONFIRMED: this target has not been confirmed as a ready shell. Confirm it in the extension popup (「确认可写」) and retry. A normal buffer or a requested profile does not prove that a shell is ready.'
+      );
+    }
+    this.acquire(target, runId, callerId, timeoutMs);
     try {
+      const ws = this.browserFor(target);
+      const key = wireKey(target, this.clientProto.get(target.clientId) ?? 1);
       const result = await runShellCommand(
         {
           ...opts,
@@ -600,14 +665,30 @@ export class Bridge {
   }
 
   async sendInput(session: string, data: string, callerId = 0): Promise<any> {
-    void callerId;
     if (this.proxyMode) {
       if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
       return this.fwd('sendInput', { session, data }, 15000);
     }
     const target = this.registry.resolve(session);
-    this.checkWritable(target, data === '\x03');
-    const ws = this.browserFor(target);
-    return this.request(ws, 'input', { data, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, 10000);
+    const interrupt = data === '\x03';
+    // Direct input takes the same lease as commands: two callers must not
+    // interleave keystrokes, and a caller waiting for a reply still holds it.
+    const opId = 'i' + crypto.randomBytes(8).toString('hex');
+    this.acquire(target, opId, callerId, 12000, interrupt);
+    try {
+      const ws = this.browserFor(target);
+      try {
+        return await this.request(ws, 'input', { data, key: wireKey(target, this.clientProto.get(target.clientId) ?? 1) }, 10000);
+      } catch (e: any) {
+        const message = String(e?.message || e);
+        // A known pre-dispatch refusal means nothing was sent. Anything else
+        // may have reached the terminal, so freeze further writes until an
+        // explicit read_screen verification.
+        if (!preSendErrorCode(message)) this.uncertain.add(targetKey(target));
+        throw e;
+      }
+    } finally {
+      this.release(target, opId);
+    }
   }
 }

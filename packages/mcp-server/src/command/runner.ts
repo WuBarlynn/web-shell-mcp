@@ -86,6 +86,12 @@ function errorCodeOf(message: string): string | null {
   return m ? m[1] : null;
 }
 
+/** Returns the pre-dispatch error code when the send never started. */
+export function preSendErrorCode(message: string): string | null {
+  const code = errorCodeOf(message);
+  return code && PRE_SEND_CODES.has(code) ? code : null;
+}
+
 function tailOf(snapshot: RunnerSnapshot | null): string {
   if (!snapshot) return '(screen not readable)';
   const lines = String(snapshot.text ?? '').split('\n');

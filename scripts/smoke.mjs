@@ -189,6 +189,7 @@ function connectFakeBrowser() {
                 mode: 'instance',
                 altScreen: false,
                 visible: true,
+                confirmed: true,
               },
             ],
           });

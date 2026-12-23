@@ -452,6 +452,35 @@ try {
   );
   assert(bindingRes === 'stored', 'manual binding stored via options page');
 
+  const confirmAndWait = async (urlSuffix, mode) => {
+    const data = await evalOpt(`new Promise((res) => chrome.runtime.sendMessage({ type: 'popup' }, (d) => res(d)))`);
+    const frame = (data?.frames || []).find(
+      (f) => String(f.url || '').endsWith(urlSuffix) && (f.terminals || []).some((t) => t.mode === mode)
+    );
+    const term = frame && frame.terminals.find((t) => t.mode === mode);
+    assert(!!term, 'terminal available for confirmation', { urlSuffix, mode, frames: data?.frames });
+    const r = await evalOpt(
+      `new Promise((res) => chrome.runtime.sendMessage({ type: 'confirmTerminal', tabId: ${frame.tabId}, frameId: ${frame.frameId}, terminalId: ${JSON.stringify(term.id)} }, (x) => res(x)))`
+    );
+    assert(r && r.ok === true, 'terminal confirmed via popup message (' + mode + ')', r);
+    const metaFor = (text) => {
+      const lines = String(text).split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const m = /^\s*url:\s*(\S+)/.exec(lines[i]);
+        if (!m || !m[1].endsWith(urlSuffix)) continue;
+        const meta = lines[i + 1] || '';
+        if (!meta.includes('mode=' + mode)) continue;
+        return meta;
+      }
+      return '';
+    };
+    await waitFor(async () => {
+      const rr = await client.callTool({ name: 'list_sessions', arguments: {} });
+      if (rr.isError) return null;
+      return metaFor(rr.content[0].text).includes('confirmed=true') ? 'ok' : null;
+    }, 5000, 'confirmed terminal listed');
+  };
+
   const xtermTarget = await cdpSend('Target.createTarget', { url: pageUrl });
 
   const listText = await waitFor(async () => {
@@ -465,6 +494,7 @@ try {
   const sm = firstSession(listText);
   assert(!!sm && listText.includes('Bastion E2E Terminal') && listText.includes('mode=instance'), 'list_sessions finds the real Chrome tab terminal (instance mode)', listText);
   const sid = sm;
+  await confirmAndWait('/', 'instance');
 
   const run = async (name, args) => (await client.callTool({ name, arguments: args })).content[0].text;
 
@@ -524,6 +554,7 @@ try {
     return findSessionByUrl(r.content[0].text, '/canvas', 'canvas');
   }, 15000, 'canvas terminal discovered by MCP server');
   assert(/^s_[A-Za-z0-9_-]+$/.test(csid), 'list_sessions finds canvas terminal (mode=canvas)', csid);
+  await confirmAndWait('/canvas', 'canvas');
 
   const cEcho = JSON.parse(await run('run_command', { session: csid, command: 'echo canvas-full' }));
   assert(cEcho.exit_code === 0 && cEcho.output === 'canvas-full', 'canvas: run_command echo (wrapped sentinel line)', cEcho);
@@ -568,6 +599,7 @@ try {
     return findSessionByUrl(r.content[0].text, '/grid', 'dom-grid');
   }, 15000, 'bound grid terminal discovered by MCP server');
   assert(/^s_[A-Za-z0-9_-]+$/.test(gsid), 'list_sessions finds manually bound dom-grid terminal', gsid);
+  await confirmAndWait('/grid', 'dom-grid');
 
   const gScreen = await run('read_screen', { session: gsid });
   assert(

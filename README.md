@@ -31,7 +31,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 - **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
 - **多客户端**：同一端口只有一个 server 进程当 owner；其它 MCP 客户端再拉起 server 时自动以 proxy 身份接入同一个 bridge（工具照常可用），owner 退出后 proxy 会自动接管端口，浏览器无缝重连。
-- **会话句柄与独占写入**：`list_sessions` 返回不透明句柄（`s_...`），由 owner 映射到 `浏览器连接 + tab + frame + documentId + 终端实例`；同一终端重复列举得到同一句柄，导航/重载/终端重建后旧句柄返回 `STALE_SESSION`。`run_command` 只在 owner 进程执行，同一终端同一时刻只有一个写者：其它进程/客户端得到 `SESSION_BUSY`。超时或送达未知的运行进入待核实状态，下一次写入要求先 `read_screen`（Ctrl+C 仍放行），避免在未确认的终端上继续叠加命令。
+- **会话句柄与独占写入**：`list_sessions` 返回不透明句柄（`s_...`），由 owner 映射到 `浏览器连接 + tab + frame + documentId + 终端实例`；同一终端重复列举得到同一句柄，导航/重载/终端实例替换后旧句柄返回 `STALE_SESSION`。`run_command` 与 `send_input` 都走 owner 的同一终端写锁：同一时刻只有一个写者，其它进程/客户端得到 `SESSION_BUSY`，Ctrl+C 也受同一把锁约束。超时或送达未知的运行进入待核实状态；只有显式 `read_screen` 能解除，`wait_for`、普通快照、重列举和诊断都不能替代核实。
 - **站点授权（可选权限）**：manifest 不再静态注入任何脚本，也不申请全站 host 权限。用户打开目标终端页 → 点击扩展图标 → 「授权本站点」（`optional_host_permissions` + `chrome.permissions.request`），后台才为该来源动态注册 page-hook/content 两段脚本。未授权站点无注入、无扫描、无 Canvas 补丁；撤销授权后已注入页面立即断开端口（需刷新才彻底移除已执行的补丁）。
 - **协议协商**：扩展与 server 的 `hello/welcome` 交换 `proto` 与 `features`。旧扩展（proto 1）仍可读屏和运行命令（回落到 3 段内部 key、无 `lines` 元数据），但 `list_sessions` 会标注 `warnings: EXTENSION_OUTDATED`；server 与扩展请成对升级。
 - **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
@@ -48,7 +48,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 - 顶部：状态点（绿=已连上 MCP server、黄=已配置等待 server、红=未配对）+ 状态文字 + 刷新按钮
 - 当前页面：当前标签页标题与 URL、已注入的页面框架数、探测到的终端总数
-- 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm` / `dom-grid`）、终端 id、`cols×rows`、`alt`/`hidden` 标记
+- 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm` / `dom-grid`）、终端 id、`cols×rows`、`alt`/`hidden`/`已确认` 标记；未确认的终端旁有「确认可写」按钮
 - 手动绑定：点「点选终端区域」后在页面上点输出区（Esc 取消），再点输入框（Esc 跳过）。绑定后该页面会出现 `dom-grid` 终端；只保存结构选择器与页面路径，不保存终端文本
 - 诊断：扩展版本、注入框架数、终端模式统计、上次失败的方法与错误码；只显示计数与错误码，不含页面或终端内容
 - 设置：直接在弹窗里填端口和 Token（同 `~/.web-shell-mcp/config.json`）点保存，扩展立刻重连；底部「选项页 ↗」打开完整选项页
@@ -62,7 +62,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 1. 先授权站点并刷新页面；打开弹窗，在「手动绑定」里点「点选终端区域」。
 2. 页面上出现提示条；点击终端输出区域（点击某一行会自动扩展到包含多行的面板），Esc 取消。
 3. 接着点击终端的输入框（如隐藏 textarea），Esc 跳过输入框（只读屏）。
-4. 重新打开弹窗可看到绑定状态；`list_sessions` 会出现 `mode=dom-grid` 的会话，`read_screen` / `send_input` / `run_command` 与其它模式一致。
+4. 重新打开弹窗可看到绑定状态；`list_sessions` 会出现 `mode=dom-grid` 的会话。先用 `read_screen` 确认内容，再到弹窗点「确认可写」，之后 `send_input` / `run_command` 与其它模式一致。
 
 约束与隐私：
 
@@ -132,7 +132,7 @@ npm run build
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
 | `read_screen` | 读屏（默认可见区；`scrollback=true` 或 `view="history"` 含历史；`view="tail"` 读缓冲区末尾，不受用户滚动影响；`max_lines` / `max_bytes` 只保留最后 N 行或字节预算内的尾部）；返回光标、`alt_screen` 等元信息 |
-| `run_command` | 执行 shell 命令，返回 JSON `{run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
+| `run_command` | 执行 shell 命令，返回 JSON `{run_id, profile, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；需先在弹窗对该目标点「确认可写」；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互；也可用有序 `actions`（text/key）替代 `text`/`keys`，整批校验后才发送 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`）；`match_mode="literal"` 改为精确文本查找，不做正则回溯 |
 
@@ -155,15 +155,16 @@ npm run build
 | 错误码 | 含义与处理 |
 | --- | --- |
 | `STALE_SESSION` | 句柄已失效（标签页关闭、文档重载、终端重建、浏览器重连），重新 `list_sessions` |
-| `SESSION_BUSY` | 另一个进程/客户端正在该终端执行命令，等待并用 `read_screen` 观察 |
-| `RUN_UNCERTAIN` | 上一次运行结果未知，先 `read_screen`；需要中断时 `send_input` 仍可发 Ctrl+C |
+| `SESSION_BUSY` | 另一个进程/客户端正在该终端执行命令或发送输入，等待并用 `read_screen` 观察 |
+| `RUN_UNCERTAIN` | 上一次写入结果未知，先 `read_screen`（只有它能解除）；需要中断时 `send_input` 仍可发 Ctrl+C |
+| `SHELL_UNCONFIRMED` | 该目标还没有在弹窗里确认成「可执行命令的 shell」；先点「确认可写」再重试 |
 | `ALT_SCREEN` / `DECODE_FAILED` | 全屏程序占用或 shell 缺 base64 解码器，先恢复普通提示符或改用 `send_input` |
 | `POWERSHELL_EXCEPTION` | PowerShell 命令抛出终止异常，前面的语句可能已执行；先 `read_screen` 核实再决定下一步 |
 | `TIMEOUT` / `DELIVERY_UNKNOWN` | 命令可能仍在运行/可能已送达，禁止直接重发 |
 
 ## 限制与注意
 
-- `run_command` 需要 shell 处在普通提示符（`alt_screen=true` 表示 vim/less/top 之类全屏程序，会直接报错提示先退出）。canvas/hterm 模式拿不到 alt screen 状态，全屏程序里请用 `send_input` + `read_screen`。
+- `run_command` 需要先在弹窗把目标确认为可执行 shell（`list_sessions` 显示 `confirmed=true`）；确认只对当前文档和终端代次有效，导航、实例替换或重新绑定后必须重新确认。`alt_screen=true`（vim/less/top 等全屏程序）会直接拒绝。canvas/hterm 模式拿不到 alt screen 状态，全屏程序里请用 `send_input` + `read_screen`。
 - `run_command` 的 POSIX 包装器需要 shell 里能解码 base64（bash/sh/dash/ash/zsh + `base64`，Linux 堡垒机标配）。缺解码器时包装器只输出 `ERR:DECODE`，返回 `error_code=DECODE_FAILED`，不执行任何命令。
 - `run_command` 的 PowerShell 包装器面向 PowerShell 7 与 Windows PowerShell 5.1（`profile="powershell"`）：命令以 UTF-8 base64 传入并用 `Invoke-Expression` 在当前会话执行；执行前清空 `$LASTEXITCODE`，未启动原生进程时恢复原值，因此不会把上一条命令的退出码算到本次；纯 cmdlet 运行不编造 `exit_code`，用 `succeeded` 表示成败。该路径尚未在真实 PowerShell 页面上验证，属于实验能力，首次使用请先跑无副作用命令确认。
 - 命令默认超时**不再自动发 Ctrl+C**（`on_timeout="report"`），因为盲目中断可能打断别人的操作或留下半执行状态；需要中断时显式传 `on_timeout="interrupt"`。
