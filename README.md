@@ -112,7 +112,7 @@ npm run build
 | --- | --- |
 | `list_sessions` | 列出所有已连接浏览器/标签页/iframe 里的终端，返回不透明会话句柄（`s_...`，不要在客户端解析或缓存过期句柄） |
 | `read_screen` | 读屏（默认可见区，`scrollback=true` 含历史）；返回光标、`alt_screen` 等元信息 |
-| `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
+| `run_command` | 执行 shell 命令，返回 JSON `{run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}`；`profile="posix"`（默认）或 `"powershell"`；`on_timeout="report"`（默认）只报告超时，`"interrupt"` 额外发一次 Ctrl+C |
 | `send_input` | 发送原样文本 + 命名按键（`enter`、`ctrl+c`、`esc`、`up`、`f1..f12`、`ctrl+a..z` 等），处理 sudo 提示、pager、vim 等交互 |
 | `wait_for` | 等输出出现匹配正则的新行（已在屏上则立即返回 `already_present=true`） |
 
@@ -122,7 +122,8 @@ npm run build
 
 | 字段 | 含义 |
 | --- | --- |
-| `exit_code` | 命令退出码（POSIX 0–255）；只有看到完整 END 记录才给出，否则为 `null` |
+| `exit_code` | 命令退出码（POSIX 0–255）；只有看到完整 END 记录才给出，否则为 `null`。PowerShell 运行只在确实启动了原生进程时给出，纯 cmdlet 运行为 `null` |
+| `succeeded` | 仅 PowerShell 运行：最后一条语句的 `$?` 成功状态；`false` 表示非终止错误，不影响 `ok`（命令本身已完成） |
 | `output` | BEGIN 与 END 之间的输出；`truncated_reason` 说明为何不完整（`BEGIN_MISSING` / `OUTPUT_TOO_LONG` / `TIMEOUT`） |
 | `delivery` | `not_sent`（未写入）/ `dispatched`（已写入）/ `unknown`（无法确认是否送达） |
 | `timed_out` / `interrupted` | 是否超时、是否按 `on_timeout="interrupt"` 发过 Ctrl+C |
@@ -136,12 +137,14 @@ npm run build
 | `SESSION_BUSY` | 另一个进程/客户端正在该终端执行命令，等待并用 `read_screen` 观察 |
 | `RUN_UNCERTAIN` | 上一次运行结果未知，先 `read_screen`；需要中断时 `send_input` 仍可发 Ctrl+C |
 | `ALT_SCREEN` / `DECODE_FAILED` | 全屏程序占用或 shell 缺 base64 解码器，先恢复普通提示符或改用 `send_input` |
+| `POWERSHELL_EXCEPTION` | PowerShell 命令抛出终止异常，前面的语句可能已执行；先 `read_screen` 核实再决定下一步 |
 | `TIMEOUT` / `DELIVERY_UNKNOWN` | 命令可能仍在运行/可能已送达，禁止直接重发 |
 
 ## 限制与注意
 
 - `run_command` 需要 shell 处在普通提示符（`alt_screen=true` 表示 vim/less/top 之类全屏程序，会直接报错提示先退出）。canvas/hterm 模式拿不到 alt screen 状态，全屏程序里请用 `send_input` + `read_screen`。
 - `run_command` 的 POSIX 包装器需要 shell 里能解码 base64（bash/sh/dash/ash/zsh + `base64`，Linux 堡垒机标配）。缺解码器时包装器只输出 `ERR:DECODE`，返回 `error_code=DECODE_FAILED`，不执行任何命令。
+- `run_command` 的 PowerShell 包装器面向 PowerShell 7 与 Windows PowerShell 5.1（`profile="powershell"`）：命令以 UTF-8 base64 传入并用 `Invoke-Expression` 在当前会话执行；执行前清空 `$LASTEXITCODE`，未启动原生进程时恢复原值，因此不会把上一条命令的退出码算到本次；纯 cmdlet 运行不编造 `exit_code`，用 `succeeded` 表示成败。该路径尚未在真实 PowerShell 页面上验证，属于实验能力，首次使用请先跑无副作用命令确认。
 - 命令默认超时**不再自动发 Ctrl+C**（`on_timeout="report"`），因为盲目中断可能打断别人的操作或留下半执行状态；需要中断时显式传 `on_timeout="interrupt"`。
 - 单条命令解码后上限 48 KiB（编码后的发送行上限 70 KiB），超出直接返回 `COMMAND_TOO_LONG`，不会写入终端。
 - canvas 终端读屏是**所见即所得**的视口文本重建：没有 scrollback 历史（`scrollback` 参数无效）、没有光标坐标；软折行不可知，输出里的行边界按物理行保留。滚动历史由页面自己的本地分页机制管理。屏幕上的 DOM 弹层（非 canvas 绘制）不会混入。

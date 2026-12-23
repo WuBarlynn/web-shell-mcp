@@ -237,5 +237,5 @@ test('physicalLines prefers rows with wrap metadata and falls back to text', () 
 
 test('malformed run ids never match', () => {
   const lines = [row('WSM:zzz:B!'), row('WSM:zzz:E:0!')];
-  assert.deepEqual(locateMarkers(lines, 'zzz'), { begin: null, end: null, err: null });
+  assert.deepEqual(locateMarkers(lines, 'zzz'), { begin: null, end: null, err: null, psEnd: null });
 });

@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import { registerTools } from '../../packages/mcp-server/dist/tools.js';
 import { runShellCommand } from '../../packages/mcp-server/dist/command/runner.js';
 import { makeDeps, makeFakeShell } from './support/fake-shell.mjs';
+import { makeFakePowerShell } from './support/fake-powershell.mjs';
 
 const SESSION = 's_testsession';
 const RUN_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
-function setup(shellOpts = {}) {
-  const shell = makeFakeShell({ columns: 40, ...shellOpts });
+function setup(shellOpts = {}, { powerShell = false } = {}) {
+  const shell = powerShell
+    ? makeFakePowerShell({ columns: 40, ...shellOpts })
+    : makeFakeShell({ columns: 40, ...shellOpts });
   const tools = new Map();
   const server = {
     registerTool(name, _schema, fn) {
@@ -85,6 +88,17 @@ test('run_command propagates a split non-zero exit code (R2) through the tool la
   const out = json(await tools.get('run_command')({ session: SESSION, command: 'exit 123' }));
   assert.equal(out.exit_code, 123);
   assert.equal(out.timed_out, false);
+});
+
+test('run_command profile=powershell reaches the runner and reports succeeded without a fake exit code', async () => {
+  const { tools } = setup({}, { powerShell: true });
+  const res = await tools.get('run_command')({ session: SESSION, command: 'echo hi', profile: 'powershell' });
+  assert.equal(res.isError, undefined);
+  const out = json(res);
+  assert.equal(out.ok, true);
+  assert.equal(out.succeeded, true);
+  assert.equal(out.exit_code, null);
+  assert.equal(out.output, 'hi');
 });
 
 test('run_command refuses alt-screen sessions without writing', async () => {

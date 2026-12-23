@@ -144,8 +144,9 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
       title: 'Run shell command',
       description:
         'Run a shell command in the session and return a JSON result: {run_id, ok, exit_code, timed_out, truncated, output, delivery, interrupted}. ' +
-        'The command is base64-encoded into a one-line POSIX wrapper that prints explicit BEGIN/END markers, so multi-line commands, quotes and UTF-8 output are captured reliably. ' +
-        'Requires a POSIX shell with base64 (bash/sh/dash/ash/zsh). The session must be at a normal prompt: alt_screen=true (vim/less/top) is refused. ' +
+        'The command is base64-encoded into a one-line wrapper that prints explicit BEGIN/END markers, so multi-line commands, quotes and UTF-8 output are captured reliably. ' +
+        'profile="posix" (default) needs a POSIX shell with base64 (bash/sh/dash/ash/zsh); profile="powershell" targets PowerShell 7 or Windows PowerShell 5.1 and additionally reports succeeded ($?) while exit_code stays null for cmdlet-only runs. ' +
+        'The session must be at a normal prompt: alt_screen=true (vim/less/top) is refused. ' +
         'The wrapper runs inside the current shell, so the working directory and variables persist. ' +
         'On timeout the default on_timeout="report" leaves the command running and returns the last screen text; on_timeout="interrupt" additionally sends Ctrl+C once. ' +
         'A command is never resent automatically: if delivery or completion is uncertain, verify with read_screen first. ' +
@@ -154,6 +155,10 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         session: z.string().describe('Opaque session handle from list_sessions'),
         command: z.string().describe('Shell command to run (single- or multi-line; executed via eval in the current shell)'),
         timeout_ms: z.number().int().optional().describe('How long to wait for completion, in milliseconds (default 30000, max 600000)'),
+        profile: z
+          .enum(['posix', 'powershell'])
+          .optional()
+          .describe('Command environment of the session: "posix" (default) or "powershell" (PowerShell 7 / Windows PowerShell 5.1)'),
         on_timeout: z
           .enum(['report', 'interrupt'])
           .optional()
@@ -166,6 +171,7 @@ export function registerTools(server: McpServer, bridge: Bridge): void {
         const result = await bridge.runCommand(args.session, {
           command: args.command,
           timeoutMs,
+          profile: args.profile === 'powershell' ? 'powershell' : 'posix',
           onTimeout: args.on_timeout === 'interrupt' ? 'interrupt' : 'report',
         });
         return text(JSON.stringify(result), !result.ok);

@@ -47,10 +47,27 @@ export interface ErrMarker extends RecordSpan {
   kind: string;
 }
 
+/**
+ * Completion record printed by the PowerShell wrapper:
+ *
+ *   WSM:<runId>:P:<1|0>:<native-exit-code-or-empty>!
+ *
+ * `1`/`0` is the success state of the last statement ($?), the optional number
+ * is only present when the run actually started a native process and therefore
+ * has an attributable $LASTEXITCODE. Cmdlet-only runs report no exit code
+ * instead of a made-up zero.
+ */
+export interface PowerShellEnd extends RecordSpan {
+  succeeded: boolean;
+  code: number | null;
+}
+
 export interface MarkerSet {
   begin: RecordSpan | null;
   end: EndMarker | null;
   err: ErrMarker | null;
+  /** PowerShell profile completion record (absent for POSIX runs). */
+  psEnd?: PowerShellEnd | null;
 }
 
 export interface LocateLimits {
@@ -99,6 +116,11 @@ export function endRecord(id: string, code: number): string {
 
 export function errRecord(id: string, kind: string): string {
   return `WSM:${id}:ERR:${kind}!`;
+}
+
+/** Completion record for the PowerShell profile (see PowerShellEnd). */
+export function psEndRecord(id: string, succeeded: boolean, code: number | null): string {
+  return `WSM:${id}:P:${succeeded ? 1 : 0}:${code === null ? '' : code}!`;
 }
 
 /** Normalize a snapshot into physical lines, keeping known wrap metadata. */
@@ -251,16 +273,38 @@ function findErr(
   return best;
 }
 
+function findPsEnd(
+  flat: Flat,
+  lines: PhysicalLine[],
+  id: string,
+  maxJoinLines: number,
+  beginOffset: number
+): PowerShellEnd | null {
+  const re = new RegExp(`WSM:${id}:P:([01]):(-?\\d{1,10})?!`, 'g');
+  let best: PowerShellEnd | null = null;
+  for (let m = re.exec(flat.text); m; m = re.exec(flat.text)) {
+    const at = m.index;
+    if (beginOffset >= 0 && at < beginOffset) continue;
+    const span = relativeEnd(lines, flat, at, at + m[0].length, maxJoinLines);
+    if (!span) continue;
+    const code = m[2] === undefined ? null : Number(m[2]);
+    if (code !== null && !Number.isSafeInteger(code)) continue;
+    best = { ...span, succeeded: m[1] === '1', code };
+  }
+  return best;
+}
+
 export function locateMarkers(lines: PhysicalLine[], id: string, limits: LocateLimits = {}): MarkerSet {
-  if (!isRunId(id)) return { begin: null, end: null, err: null };
+  if (!isRunId(id)) return { begin: null, end: null, err: null, psEnd: null };
   const cfg = { ...DEFAULT_LIMITS, ...limits };
   const flat = flattenWindow(lines, cfg.maxScanLines, cfg.maxScanChars);
-  if (!flat.text) return { begin: null, end: null, err: null };
+  if (!flat.text) return { begin: null, end: null, err: null, psEnd: null };
   const beginOffset = findLiteral(flat, lines, beginRecord(id), cfg.maxJoinLines);
   return {
     begin: beginOffset >= 0 ? spanAt(flat, beginOffset, beginRecord(id).length) : null,
     end: findEnd(flat, lines, id, cfg.maxJoinLines, beginOffset),
     err: findErr(flat, lines, id, cfg.maxJoinLines, beginOffset),
+    psEnd: findPsEnd(flat, lines, id, cfg.maxJoinLines, beginOffset),
   };
 }
 

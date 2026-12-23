@@ -8,6 +8,7 @@ import {
   type PhysicalLine,
 } from './marker.js';
 import { CommandTooLongError, buildPosixCommand } from './profiles/posix.js';
+import { buildPowerShellCommand } from './profiles/powershell.js';
 
 export interface RunnerSnapshot {
   mode?: string;
@@ -34,6 +35,8 @@ export type TimeoutPolicy = 'report' | 'interrupt';
 export interface RunOptions {
   command: string;
   timeoutMs: number;
+  /** Command environment used to wrap and complete the run (default posix). */
+  profile?: 'posix' | 'powershell';
   /** What to do when the completion record did not arrive in time. */
   onTimeout?: TimeoutPolicy;
   runId?: string;
@@ -48,6 +51,8 @@ export interface RunResult {
   run_id: string;
   ok: boolean;
   exit_code: number | null;
+  /** PowerShell runs only: success state of the last statement ($?). */
+  succeeded?: boolean;
   timed_out: boolean;
   truncated: boolean;
   truncated_reason?: string;
@@ -106,7 +111,10 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
 
   let line: string;
   try {
-    line = buildPosixCommand(runId, opts.command, { maxCommandBytes: opts.maxCommandBytes }).line;
+    line =
+      opts.profile === 'powershell'
+        ? buildPowerShellCommand(runId, opts.command, { maxCommandBytes: opts.maxCommandBytes }).line
+        : buildPosixCommand(runId, opts.command, { maxCommandBytes: opts.maxCommandBytes }).line;
   } catch (e) {
     if (e instanceof CommandTooLongError) {
       return { ...result, error_code: 'COMMAND_TOO_LONG', message: e.message };
@@ -163,6 +171,15 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
   const fromMarkers = (frame: RunnerSnapshot, markers: MarkerSet): RunResult => {
     const lines = physicalLines(frame);
     if (markers.err) {
+      if (markers.err.kind === 'EXCEPTION') {
+        return {
+          ...result,
+          delivery,
+          error_code: 'POWERSHELL_EXCEPTION',
+          message:
+            'The PowerShell command threw a terminating error; earlier statements may already have run. Verify the screen before retrying.',
+        };
+      }
       return {
         ...result,
         delivery,
@@ -170,13 +187,15 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
         message: `The shell could not decode the command (${markers.err.kind}); nothing was executed. Check that base64 is available in this shell.`,
       };
     }
-    // Callers only invoke this with an END record present.
-    const end = markers.end!;
-    const extracted = extractOutput(lines, markers.begin, end, { maxChars: opts.maxOutputChars ?? 60000 });
+    // Callers only invoke this with a completion record present.
+    const ps = markers.psEnd;
+    const span = ps ?? markers.end!;
+    const extracted = extractOutput(lines, markers.begin, span, { maxChars: opts.maxOutputChars ?? 60000 });
     return {
       ...result,
       ok: true,
-      exit_code: end.code,
+      ...(ps ? { succeeded: ps.succeeded } : {}),
+      exit_code: ps ? ps.code : markers.end!.code,
       output: extracted.output,
       truncated: extracted.truncated,
       ...(extracted.reason ? { truncated_reason: extracted.reason } : {}),
@@ -186,7 +205,7 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
 
   const settle = async (markers: MarkerSet, frame: RunnerSnapshot, allowHistory: boolean): Promise<RunResult | null> => {
     if (markers.err) return fromMarkers(frame, markers);
-    if (!markers.end) return null;
+    if (!markers.end && !markers.psEnd) return null;
     if (markers.begin) return fromMarkers(frame, markers);
     // BEGIN is outside the viewport: one bounded history read before declaring
     // the output unattributable.
@@ -194,13 +213,14 @@ export async function runShellCommand(opts: RunOptions, deps: RunnerDeps): Promi
       const full = await trySnapshot(true, BACKFILL_TIMEOUT_MS);
       if (full) {
         const fullMarkers = locateMarkers(physicalLines(full), runId);
-        if (fullMarkers.end) return fromMarkers(full, fullMarkers);
+        if (fullMarkers.end || fullMarkers.psEnd) return fromMarkers(full, fullMarkers);
       }
     }
     return {
       ...result,
       ok: true,
-      exit_code: markers.end.code,
+      ...(markers.psEnd ? { succeeded: markers.psEnd.succeeded } : {}),
+      exit_code: markers.end ? markers.end.code : markers.psEnd!.code,
       truncated: true,
       truncated_reason: 'BEGIN_MISSING',
       delivery,
