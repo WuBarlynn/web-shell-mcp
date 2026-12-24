@@ -18,6 +18,7 @@
 
 ```
 AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS bridge 127.0.0.1:47653）
+                         │                          └─ 本地 SSH 中转 127.0.0.1:47654（可选）
                          ▲ WebSocket（token 握手，扩展主动外连）
                          │
                  Chrome 扩展 background (service worker)
@@ -50,6 +51,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - 当前页面：当前标签页标题与 URL、已注入的页面框架数、探测到的终端总数
 - 探测到的终端：按页面/框架分组列出**所有标签页**里的终端——模式标签（`instance` / `dom` / `canvas` / `hterm` / `dom-grid`）、终端 id、`cols×rows`、`alt`/`hidden`/`已确认` 标记；未确认的终端旁有「确认可写」按钮
 - 手动绑定：点「点选终端区域」后在页面上点输出区（Esc 取消），再点输入框（Esc 跳过）。绑定后该页面会出现 `dom-grid` 终端；只保存结构选择器与页面路径，不保存终端文本
+- 本地 SSH 中转：显示中转端口与 `ssh -p <port> relay@127.0.0.1` 命令，可复制命令/密码，或用 W Term / ssh:// / Xshell / iTerm2 深链接打开本地工具（协议未注册时请用复制命令）
 - 诊断：扩展版本、注入框架数、终端模式统计、上次失败的方法与错误码；只显示计数与错误码，不含页面或终端内容
 - 设置：直接在弹窗里填端口和 Token（同 `~/.web-shell-mcp/config.json`）点保存，扩展立刻重连；底部「选项页 ↗」打开完整选项页
 
@@ -71,6 +73,20 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - 输入只发往已绑定的输入框；未绑定输入框时 `send_input` / `run_command` 返回 `INPUT_AMBIGUOUS`，不会按键到页面上的搜索框、登录框等其它控件。
 - 绑定按站点来源 + 页面路径保存（`chrome.storage.local`），页面路径变化后视为未绑定，需要重新点选；可在弹窗「清除绑定」删除。
 - 只保存选择器、来源路径和时间，不保存任何终端文本或页面内容。
+
+## 本地 SSH 中转（把 web 终端接到本地 SSH 工具）
+
+server 启动时会在 `127.0.0.1:47654` 起一个真实的 SSH 服务，把当前 web 终端镜像到本地 SSH 客户端：
+
+```bash
+ssh -p 47654 relay@127.0.0.1     # 密码 = ~/.web-shell-mcp/config.json 里的 token
+```
+
+- 用户名可以是 `relay`（自动选第一个已确认终端，没有确认则选第一个），也可以是 `list_sessions` 返回的 `s_...` 句柄（镜像指定终端）。
+- 连接后进入备用屏，实时重绘 web 终端的可见文本与光标；本地按键原样回传到 web 终端（与 `send_input` 走同一把写锁，遇到 `SESSION_BUSY` 会提示）。
+- 扩展弹窗「本地 SSH 中转」区会显示端口，并提供 `wterm://connect?...`、`ssh://`、`xshell://`、`iterm2://` 深链接按钮；深链接只带主机元数据，不含密码，且需要对应工具注册了该协议，未生效时用「复制命令」。
+- 配置：`~/.web-shell-mcp/config.json` 里 `relayEnabled`（默认 `true`）与 `relayPort`（默认 `47654`，不能与 `port` 相同）。首次启动会在同目录生成 `relay_host_key`（0600）。
+- 只镜像文本与光标：不还原颜色、鼠标上报、滚动历史、窗口尺寸变化；`vim`/`less` 等全屏程序会按当前视口重绘。
 
 ## 安装
 
@@ -184,6 +200,9 @@ npm run build
 - 修改 `packages/extension` 代码后需 `npm run build` 并在 `chrome://extensions` 里点重新加载（`manifest.json` 需要 Chrome/Edge ≥ 120）。
 - 扩展在页面 `document_start` 自动注入所有 http/https 标签页与 iframe；安装或更新扩展前已打开的页面需要刷新一次才能获得脚本。
 - 手动绑定只保存结构选择器与页面路径，不保存终端文本；`run_command` 仍需用户在弹窗确认「可写」。如只希望检测固定几台堡垒机，可在 `manifest.json` 里收窄 `host_permissions` 与 `content_scripts.matches` 后重新构建。
+- 本地 SSH 中转只监听 `127.0.0.1`，只接受密码（= 本地配对 token），不开放密钥登录、端口转发、SFTP 或 subsystem；它服务的对象就是当前 web 终端，不额外持有远端凭据。
+- 中转是文本镜像：不还原颜色、鼠标、滚动历史和窗口尺寸变化；`canvas`/`hterm` 模式按 300ms 轮询，`vim`/`less` 等全屏程序会按视口重绘，输入延迟明显高于本地终端。
+- 中转与 MCP 工具共用同一把终端写锁：同一终端上同时运行 `run_command` 时，中转里的按键会收到 `SESSION_BUSY`，反之亦然；需要交互时请暂停另一侧的写入。
 
 ## 安全
 
@@ -192,17 +211,18 @@ npm run build
 - `list_sessions` 默认只返回来源信息：URL 去掉查询串、片段和用户信息（保留 scheme/host/port/path），标题折叠空白并限长。
 - 输入绑定只在终端自身面板内寻找唯一的隐藏输入框；出现多个无法区分的候选时返回 `INPUT_AMBIGUOUS` 并拒绝发送，绝不回退到整页搜索框/登录框。
 - 扩展默认申请所有 http/https 页面的注入权限，这是自动检测的必要条件；只应从可信来源安装构建产物。更新扩展后建议刷新已打开的终端页，以加载新的 page hook 并清理旧动态脚本。
+- SSH 中转只在回环地址监听，认证密码是本地配对 token（常数时间比较）；主机密钥保存在 `~/.web-shell-mcp/relay_host_key`（0600）。它不提供命令执行 API，只转发当前终端的输入输出。
 - 建议客户端侧按需确认高危命令；所有经桥的命令天然出现在终端回显里，便于审计。
 
 ## 测试
 
 ```bash
 npm test              # = build + test:unit + smoke + e2e:page + e2e:canvas + e2e:ext
-npm run test:unit     # 离线单测（node:test）：标记切分/退出码/回显/解码失败/超时策略/工具层，不需要网络或浏览器
+npm run test:unit     # 离线单测（node:test）：标记切分/退出码/回显/解码失败/超时策略/工具层/SSH 中转与屏幕重绘，不需要网络或浏览器
 npm run smoke         # MCP server + 假浏览器客户端（协议/标记/超时/按键/多进程 proxy）
 npm run e2e:page      # headless Chrome + 真 xterm.js 6 测 page-hook（发现路径、DOM 兜底、换行合并、alt screen、视口/历史、重挂载）
 npm run e2e:canvas    # headless Chrome + canvas 终端复刻页（xcloud 画法：逐字符 fillText、宽字符、光标、drawImage 复制）+ hterm 复刻页
-npm run e2e:ext       # 全栈：真 Chrome 加载扩展（CDP Extensions.loadUnpacked）+ 真 MCP server + xterm 页与 canvas 页两个会话全流程
+npm run e2e:ext       # 全栈：真 Chrome 加载扩展（CDP Extensions.loadUnpacked）+ 真 MCP server + xterm 页与 canvas 页两个会话全流程 + 真实 SSH 客户端镜像与输入回传
 ```
 
 `e2e:page` / `e2e:canvas` / `e2e:ext` 需要 macOS 上的 Google Chrome（或 `CHROME=/path/to/chrome`）。

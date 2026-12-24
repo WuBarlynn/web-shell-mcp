@@ -17,10 +17,12 @@ function withHome(fn) {
   }
 }
 
-test('missing config is created with a default port and a strong token', () => {
+test('missing config is created with a default port, relay settings and a strong token', () => {
   withHome((home) => {
     const { config, path: file } = loadConfig();
     assert.equal(config.port, 47653);
+    assert.equal(config.relayEnabled, true);
+    assert.equal(config.relayPort, 47654);
     assert.match(config.token, /^[0-9a-f]{48}$/);
     assert.equal(file, path.join(home, '.web-shell-mcp', 'config.json'));
     const stat = fs.statSync(file);
@@ -41,7 +43,33 @@ test('a valid existing config is used as-is', () => {
     const file = path.join(dir, 'config.json');
     fs.writeFileSync(file, JSON.stringify({ port: 50001, token: 'abcdef0123456789abcdef' }));
     const { config } = loadConfig();
-    assert.deepEqual(config, { port: 50001, token: 'abcdef0123456789abcdef' });
+    // Older configs without relay fields get the relay defaults.
+    assert.deepEqual(config, {
+      port: 50001,
+      token: 'abcdef0123456789abcdef',
+      relayEnabled: true,
+      relayPort: 47654,
+    });
+  });
+});
+
+test('relay settings are validated and can be disabled', () => {
+  withHome((home) => {
+    const dir = path.join(home, '.web-shell-mcp');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'config.json');
+
+    fs.writeFileSync(file, JSON.stringify({ port: 47653, token: 'abcdef0123456789abcdef', relayEnabled: false, relayPort: 50002 }));
+    assert.deepEqual(loadConfig().config, { port: 47653, token: 'abcdef0123456789abcdef', relayEnabled: false, relayPort: 50002 });
+
+    fs.writeFileSync(file, JSON.stringify({ port: 47653, token: 'abcdef0123456789abcdef', relayEnabled: 'yes' }));
+    assert.throws(() => loadConfig(), /invalid "relayEnabled"/);
+
+    fs.writeFileSync(file, JSON.stringify({ port: 47653, token: 'abcdef0123456789abcdef', relayPort: 70000 }));
+    assert.throws(() => loadConfig(), /invalid "relayPort"/);
+
+    fs.writeFileSync(file, JSON.stringify({ port: 47653, token: 'abcdef0123456789abcdef', relayPort: 47653 }));
+    assert.throws(() => loadConfig(), /must differ/);
   });
 });
 

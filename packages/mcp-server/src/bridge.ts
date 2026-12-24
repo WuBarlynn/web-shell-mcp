@@ -103,6 +103,9 @@ export class Bridge {
   private confirmed = new Set<string>();
   /** True when the last listing had an unresponsive browser or frame. */
   lastListPartial = false;
+  // Loopback SSH relay status, pushed to the extension so its popup can show
+  // the port and open a local SSH client.
+  private relayInfo?: () => { enabled: boolean; port: number; clients: number };
 
   // proxy-mode state
   private proxyMode = false;
@@ -179,6 +182,27 @@ export class Bridge {
     return this.proxyMode ? this.lastKnownClients : this.clients.size;
   }
 
+  setRelayInfo(fn: () => { enabled: boolean; port: number; clients: number }): void {
+    this.relayInfo = fn;
+  }
+
+  /** Push the current relay state to every connected browser. */
+  broadcastRelayInfo(): void {
+    if (!this.relayInfo) return;
+    let info: { enabled: boolean; port: number; clients: number };
+    try {
+      info = this.relayInfo();
+    } catch {
+      return;
+    }
+    const msg = JSON.stringify({ type: 'relayInfo', enabled: !!info.enabled, port: info.port, clients: info.clients });
+    for (const ws of this.clients.keys()) {
+      try {
+        ws.send(msg);
+      } catch {}
+    }
+  }
+
   private callerIdFor(ws: WebSocket): number {
     return this.clients.get(ws) ?? this.peerIds.get(ws) ?? 0;
   }
@@ -238,6 +262,13 @@ export class Bridge {
               features: FEATURES,
             })
           );
+          // Browsers display the relay endpoint; peers have no UI and need none.
+          if (!isPeer && this.relayInfo) {
+            try {
+              const info = this.relayInfo();
+              ws.send(JSON.stringify({ type: 'relayInfo', enabled: !!info.enabled, port: info.port, clients: info.clients }));
+            } catch {}
+          }
         } else {
           ws.close(4001, 'unauthorized');
         }

@@ -19,6 +19,94 @@
   const bindingStateEl = $('binding-state');
   const bindStartEl = $('bind-start') as HTMLButtonElement;
   const bindClearEl = $('bind-clear') as HTMLButtonElement;
+  const relayStateEl = $('relay-state');
+  const relayCommandEl = $('relay-command');
+  const relayCopyCmdEl = $('relay-copy-cmd') as HTMLButtonElement;
+  const relayCopyPassEl = $('relay-copy-pass') as HTMLButtonElement;
+  const relayMsgEl = $('relay-msg');
+  const relayOpenEls = Array.from(document.querySelectorAll('.relay-open')) as HTMLButtonElement[];
+
+  interface RelayState {
+    connected: boolean;
+    enabled: boolean;
+    port: number;
+    clients: number;
+    token: string;
+  }
+  let relay: RelayState = { connected: false, enabled: false, port: 0, clients: 0, token: '' };
+  const RELAY_DEFAULT_PORT = 47654;
+
+  function sshCommand(port: number): string {
+    return `ssh -p ${port} relay@127.0.0.1`;
+  }
+
+  // Deep links only carry host metadata (never the password); each tool decides
+  // whether it has the scheme registered. The copied command always works.
+  function schemeUrl(scheme: string, port: number): string {
+    if (scheme === 'wterm') {
+      return `wterm://connect?host=127.0.0.1&port=${port}&username=relay&name=Web%20Terminal%20Relay`;
+    }
+    return `${scheme}://relay@127.0.0.1:${port}`;
+  }
+
+  function flashRelay(text: string): void {
+    relayMsgEl.textContent = text;
+    setTimeout(() => {
+      if (relayMsgEl.textContent === text) relayMsgEl.textContent = '';
+    }, 1400);
+  }
+
+  function copyRelay(text: string, label: string): void {
+    if (!text) return;
+    const done = () => flashRelay(label);
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        done();
+      } catch {}
+      ta.remove();
+    };
+    try {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } catch {
+      fallback();
+    }
+  }
+
+  function updateRelayButtons(): void {
+    const ready = relay.connected && relay.enabled && relay.port > 0;
+    relayCopyCmdEl.disabled = !ready;
+    relayCopyPassEl.disabled = !relay.token;
+    for (const b of relayOpenEls) b.disabled = !ready;
+  }
+
+  function refreshRelay(): void {
+    try {
+      chrome.runtime.sendMessage({ type: 'relayInfo' }, (r: any) => {
+        if (chrome.runtime.lastError || !r) return;
+        relay = {
+          connected: !!r.connected,
+          enabled: !!r.enabled,
+          port: Number(r.port) || 0,
+          clients: Number(r.clients) || 0,
+          token: String(r.token || ''),
+        };
+        if (!relay.connected) {
+          relayStateEl.textContent = '等待 MCP server：server 启动后会自动监听 127.0.0.1。';
+        } else if (!relay.enabled) {
+          relayStateEl.textContent = `中转未启用（端口 ${relay.port || '?'}）：config.json 里 relayEnabled=false，或端口被占用。`;
+        } else {
+          relayStateEl.textContent = `已监听 127.0.0.1:${relay.port}，等待本地 SSH 客户端连接`;
+        }
+        relayCommandEl.textContent = sshCommand(relay.port || RELAY_DEFAULT_PORT);
+        updateRelayButtons();
+      });
+    } catch {}
+  }
 
   let currentTabId: number | null = null;
   let currentPrefix = '';
@@ -208,6 +296,22 @@
     } catch {}
   });
 
+  relayCopyCmdEl.addEventListener('click', () => copyRelay(sshCommand(relay.port || RELAY_DEFAULT_PORT), '已复制命令'));
+  relayCopyPassEl.addEventListener('click', () => copyRelay(relay.token, '已复制密码'));
+  for (const btn of relayOpenEls) {
+    btn.addEventListener('click', () => {
+      if (!relay.enabled || !relay.port) return;
+      const url = schemeUrl(String(btn.dataset.scheme || 'ssh'), relay.port);
+      try {
+        window.location.href = url;
+      } catch {
+        try {
+          window.open(url, '_blank');
+        } catch {}
+      }
+    });
+  }
+
   function refresh(): void {
     try {
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -233,6 +337,7 @@
         renderState(d);
       });
     } catch {}
+    refreshRelay();
   }
 
   chrome.storage.local.get(['port', 'token'], (r) => {

@@ -6,9 +6,14 @@ import crypto from 'node:crypto';
 export interface Config {
   port: number;
   token: string;
+  /** Start the loopback SSH relay that mirrors a web terminal. */
+  relayEnabled: boolean;
+  /** Port for the SSH relay (always bound to 127.0.0.1). */
+  relayPort: number;
 }
 
 const DEFAULT_PORT = 47653;
+const DEFAULT_RELAY_PORT = 47654;
 const MIN_TOKEN_LENGTH = 16;
 
 function configDir(): string {
@@ -27,11 +32,26 @@ function validate(raw: any, file: string): Config {
   if (typeof token !== 'string' || token.length < MIN_TOKEN_LENGTH) {
     throw new Error(`config file ${file} has an invalid "token"; expected a string of at least ${MIN_TOKEN_LENGTH} characters.`);
   }
-  return { port, token };
+  if (raw.relayEnabled !== undefined && typeof raw.relayEnabled !== 'boolean') {
+    throw new Error(`config file ${file} has an invalid "relayEnabled" (${JSON.stringify(raw.relayEnabled)}); expected true or false.`);
+  }
+  const relayPort = raw.relayPort === undefined ? DEFAULT_RELAY_PORT : raw.relayPort;
+  if (!Number.isInteger(relayPort) || relayPort < 1 || relayPort > 65535) {
+    throw new Error(`config file ${file} has an invalid "relayPort" (${JSON.stringify(raw.relayPort)}); expected an integer 1-65535.`);
+  }
+  if (relayPort === port) {
+    throw new Error(`config file ${file} uses the same port for "port" and "relayPort"; they must differ.`);
+  }
+  return { port, token, relayEnabled: raw.relayEnabled !== false, relayPort };
 }
 
 function freshConfig(): Config {
-  return { port: DEFAULT_PORT, token: crypto.randomBytes(24).toString('hex') };
+  return {
+    port: DEFAULT_PORT,
+    token: crypto.randomBytes(24).toString('hex'),
+    relayEnabled: true,
+    relayPort: DEFAULT_RELAY_PORT,
+  };
 }
 
 /**

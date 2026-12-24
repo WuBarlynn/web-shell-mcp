@@ -54,6 +54,10 @@
       button.secondary:hover { border-color: #8b949e; }
       button:disabled { opacity: 0.5; cursor: default; }
       #msg { color: #3fb950; font-size: 11px; }
+      .cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; background: #161b22; border: 1px solid #21262d; border-radius: 6px; padding: 5px 8px; margin-top: 5px; overflow-wrap: anywhere; }
+      .relay-tools { flex-wrap: wrap; gap: 6px; }
+      .relay-tools button { padding: 4px 9px; font-size: 11px; }
+      #relay-msg { color: #3fb950; font-size: 11px; }
       .foot { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px 11px; color: #6e7681; font-size: 11px; }
     </style>
   </head>
@@ -85,6 +89,24 @@
         <button id="bind-clear" class="secondary" disabled>清除绑定</button>
       </div>
       <div class="stats">点击终端输出区域；Esc 取消，再按 Esc 跳过输入框。选择器只保存在本地。</div>
+    </div>
+
+    <div class="section">
+      <div class="sec-head"><span class="sec-title">本地 SSH 中转</span></div>
+      <div id="relay-state" class="stats">检测中…</div>
+      <div id="relay-command" class="cmd">ssh -p 47654 relay@127.0.0.1</div>
+      <div class="row">
+        <button id="relay-copy-cmd" class="secondary" disabled>复制命令</button>
+        <button id="relay-copy-pass" class="secondary" disabled>复制密码</button>
+        <span id="relay-msg"></span>
+      </div>
+      <div class="row relay-tools">
+        <button class="secondary relay-open" data-scheme="wterm" disabled title="需要已安装 W Term 并注册 wterm:// 协议">W Term</button>
+        <button class="secondary relay-open" data-scheme="ssh" disabled title="交给系统已注册的 ssh:// 处理程序">ssh://</button>
+        <button class="secondary relay-open" data-scheme="xshell" disabled title="需要对应工具注册 xshell:// 协议">Xshell</button>
+        <button class="secondary relay-open" data-scheme="iterm2" disabled title="需要对应工具注册 iterm2:// 协议">iTerm2</button>
+      </div>
+      <div class="stats">连上后镜像当前 web 终端的文本与光标，按键回传到 web 终端；不还原颜色、鼠标和滚动历史。只监听 127.0.0.1，密码就是上方的配对 token。</div>
     </div>
 
     <div class="section">

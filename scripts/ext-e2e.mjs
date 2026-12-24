@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import ssh2 from 'ssh2';
 import WebSocket from 'ws';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -335,8 +336,19 @@ const testPort = await new Promise((resolve, reject) => {
   });
 });
 const testToken = crypto.randomBytes(24).toString('hex');
+const testRelayPort = await new Promise((resolve, reject) => {
+  const s = net.createServer();
+  s.once('error', reject);
+  s.listen(0, '127.0.0.1', () => {
+    const p = s.address().port;
+    s.close(() => resolve(p));
+  });
+});
 fs.mkdirSync(path.join(tmpHome, '.web-shell-mcp'), { recursive: true });
-fs.writeFileSync(path.join(tmpHome, '.web-shell-mcp/config.json'), JSON.stringify({ port: testPort, token: testToken }));
+fs.writeFileSync(
+  path.join(tmpHome, '.web-shell-mcp/config.json'),
+  JSON.stringify({ port: testPort, token: testToken, relayPort: testRelayPort })
+);
 
 const transport = new StdioClientTransport({
   command: process.execPath,
@@ -690,6 +702,37 @@ try {
   assert(cancelResult && cancelResult.ok === false && /已取消点选/.test(cancelResult.error || ''), 'Escape cancels the pick', cancelResult);
   assert((await evalG2(`document.getElementById('__wsm_pick_host') === null`)) === true, 'Escape removes the pick overlay');
 
+  // ---------- loopback SSH relay: real SSH client mirrors a real web terminal ----------
+  const relaySid = await waitFor(async () => {
+    const r = await client.callTool({ name: 'list_sessions', arguments: {} });
+    if (r.isError) return null;
+    return findSessionByUrl(r.content[0].text, '/', 'instance');
+  }, 8000, 'xterm session for the relay');
+  const sshConn = await new Promise((resolve, reject) => {
+    const c = new ssh2.Client();
+    c.on('ready', () => resolve(c));
+    c.on('error', reject);
+    c.connect({ host: '127.0.0.1', port: cfg.relayPort, username: relaySid, password: cfg.token, readyTimeout: 8000 });
+  });
+  const relayStream = await new Promise((resolve, reject) => {
+    sshConn.shell({ term: 'xterm-256color', cols: 80, rows: 24 }, (e, s) => (e ? reject(e) : resolve(s)));
+  });
+  let relayOut = '';
+  relayStream.on('data', (d) => {
+    relayOut += d.toString();
+  });
+  relayStream.stderr?.on('data', (d) => {
+    relayOut += d.toString();
+  });
+  await waitFor(() => (relayOut.includes('root@bastion') ? 'ok' : null), 10000, 'relay mirrors the web screen');
+  assert(/\x1b\[\?1049h/.test(relayOut), 'relay enters the alternate screen');
+  relayStream.write('echo relay-e2e\r');
+  await waitFor(async () => {
+    const r = await run('read_screen', { session: relaySid });
+    return r.includes('relay-e2e') ? 'ok' : null;
+  }, 8000, 'relay keystrokes reach the web terminal');
+  sshConn.end();
+
   // ---------- R01: navigation retires the previous document handle ----------
   const staleTarget = await cdpSend('Target.createTarget', { url: pageUrl + 'stale' });
   const staleSid = await waitFor(async () => {
@@ -758,6 +801,16 @@ try {
   assert(/当前页面/.test(popupText) && /探测到的终端/.test(popupText) && /设置/.test(popupText), 'popup shows page info, terminals section and settings', popupText.slice(0, 300));
   assert(/自动注入/.test(popupText) && !/授权本站点/.test(popupText) && !/未授权/.test(popupText), 'popup has no site authorization flow', popupText.slice(0, 400));
   assert(/手动绑定/.test(popupText) && /点选终端区域/.test(popupText), 'popup shows the manual binding section', popupText.slice(0, 400));
+  assert(
+    /本地 SSH 中转/.test(popupText) && popupText.includes(`ssh -p ${cfg.relayPort} relay@127.0.0.1`),
+    'popup shows the SSH relay section and command',
+    popupText.slice(0, 700)
+  );
+  const relayState = await waitFor(async () => {
+    const t = await evalPopup(`document.getElementById('relay-state').textContent`);
+    return t && /已监听 127\.0\.0\.1:\d+/.test(t) ? t : null;
+  }, 8000, 'relay listening state in the popup');
+  assert(relayState.includes(`:${cfg.relayPort}`), 'popup reports the relay port from the server', relayState);
   assert(/诊断/.test(popupText) && /扩展 v\d+\.\d+\.\d+/.test(popupText), 'popup shows sanitized diagnostics', popupText.slice(-400));
   const prefill = await evalPopup(
     `(() => { const p = document.getElementById('port'); const t = document.getElementById('token'); return { port: p && p.value, tokenLen: t && t.value ? t.value.length : 0 }; })()`

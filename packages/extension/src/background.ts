@@ -65,6 +65,9 @@ const MAX_BINDINGS = 50;
 let bindings: StoredBinding[] = [];
 // Last manual-binding failure, shown in the popup instead of failing silently.
 let lastBindingError = '';
+// Loopback SSH relay endpoint, pushed by the server after the welcome message.
+// The popup uses it to build the ssh command and tool deep links.
+let relayInfo: { enabled: boolean; port: number; clients: number } = { enabled: false, port: 0, clients: 0 };
 // Local writes invalidate storage reads that started earlier; otherwise an
 // in-flight reload could resurrect a binding we just cleared.
 let bindingsWriteSeq = 0;
@@ -398,6 +401,8 @@ function connect(): void {
     }
     if (m?.type === 'welcome') {
       welcomed = true;
+    } else if (m?.type === 'relayInfo') {
+      relayInfo = { enabled: !!m.enabled, port: Number(m.port) || 0, clients: Number(m.clients) || 0 };
     } else if (m?.type === 'req') {
       void handleReq(m);
     }
@@ -506,6 +511,18 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
       frames: frames.size,
       version: chrome.runtime.getManifest().version,
       lastFailure,
+    });
+    return true;
+  }
+  if (msg?.type === 'relayInfo') {
+    sendResponse({
+      connected: welcomed && !!ws && ws.readyState === 1,
+      enabled: relayInfo.enabled,
+      port: relayInfo.port,
+      clients: relayInfo.clients,
+      // The relay password is the same local pairing token the popup already
+      // stores; returning it lets the user copy it without retyping.
+      token: cfg.token,
     });
     return true;
   }

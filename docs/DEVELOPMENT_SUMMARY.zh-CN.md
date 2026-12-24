@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.5.1**（2026-12-24）
+- 版本：**v0.6.0**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.5.1 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.5.1)
+- 发布：[v0.6.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.0)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -39,23 +39,23 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.5.1.zip` | 38 KB | `dacb6a66ec50e9dfc88f52a08bc7b2569b2598aba77b26b0ec5ddd7f221b49ad` |
-| `web-shell-mcp-server-v0.5.1.zip` | 5.7 MB | `adb16c6912b770f88aefbd308b85f3b2a0f9d7da10dff1590d0a42f01c713051` |
+| `web-shell-mcp-extension-v0.6.0.zip` | 40 KB | `02efabea9dd26270be82e9be87ab154a2cd26515792c8c65f527408795b59351` |
+| `web-shell-mcp-server-v0.6.0.zip` | 6.4 MB | `578b5e6b80af5178a6d6c9c478bbfa8e56a93a631a299d6cb506e9bec992b443` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.5.1`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.0`。
 
 ### 2.2 验证结果
 
 | 套件 | 结果 | 覆盖 |
 | --- | --- | --- |
-| 单元测试（12 个文件） | **130 / 130 通过** | 标记解析、POSIX/PowerShell 包装、runner、会话、桥角色、桥写锁、配置、脱敏、正则预算、工具层 |
+| 单元测试（15 个文件） | **139 / 139 通过** | 标记解析、POSIX/PowerShell 包装、runner、会话、桥角色、桥写锁、配置、脱敏、正则预算、工具层、SSH 中转与屏幕重绘 |
 | `smoke` | 通过 | 真实 bridge、MCP stdio、多客户端 proxy、owner 接管、工具数量 |
 | `e2e:page` | 通过 | 真实 xterm.js 6 页面：实例发现、完成标记、视口/历史/tail、重挂载、同节点实例替换、单次派发、确认代次 |
 | `e2e:canvas` | 通过 | Canvas2D 复刻页、hterm 影子 DOM、input-event 终端、输入面板边界、F1/CRLF/取消、结构化动作、drawImage 偏移与尺寸重置 |
 | `e2e:grid` | 通过 | 手动绑定读取/输入、诱饵隔离、选择器唯一性、点选与 Esc |
-| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：自动注入、确认可写、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除、Esc 取消与整页背景拒绝、导航失效、SPA 路径变化 |
+| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：自动注入、确认可写、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除、Esc 取消与整页背景拒绝、导航失效、SPA 路径变化、真实 SSH 客户端镜像与按键回传 |
 
 完整命令：`npm test`（build + 单元 + smoke + 4 个浏览器套件）。
 
@@ -86,6 +86,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.4.0 | 本次发布 | 安全加固版本、CI 与发布产物 |
 | v0.5.0 | 本次发布 | 按用户要求取消逐站点授权：所有 http/https 页面静态注入并自动检测 |
 | v0.5.1 | 本次发布 | 修复手动绑定：`activeTab` 读取当前标签、页面钩子预检、失败原因持久显示、Esc 真正取消并移除覆盖层、拒绝整页背景选择 |
+| v0.6.0 | 本次发布 | 本地 SSH 中转：在 127.0.0.1 起 SSH 服务，把当前 web 终端镜像到 W Term / iTerm2 / Xshell / ssh 客户端并回传按键；弹窗新增中转区与深链接 |
 
 ## 4. 开发内容
 
@@ -223,6 +224,21 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 
 诊断信息只含计数与错误码，不含 URL、标题、终端文本或命令内容。
 
+### 4.10 本地 SSH 中转
+
+目标：不新增 MCP 工具，也不复制会话，而是让本地 SSH 客户端（W Term、iTerm2、Xshell、OpenSSH）直接「看到」当前 web 终端。
+
+实现（`packages/mcp-server/src/relay/`）：
+
+- `server.ts`：基于 `ssh2` 的 SSH 服务端，只监听 `127.0.0.1:47654`（`relayPort` 可配）；密码为本机配对 token（sha256 常数时间比较），支持 password 与 keyboard-interactive；主机密钥首次生成到 `~/.web-shell-mcp/relay_host_key`（0600）。不开放端口转发、SFTP、agent 转发或 subsystem。
+- 用户名即目标：`relay` 选第一个已确认终端（否则第一个），`s_...` 精确指定 `list_sessions` 句柄；通过同一 `Bridge` 的 `listSessions` / `requestSession('snapshot')` / `sendInput` 访问终端，因此 owner/proxy、写锁、`STALE_SESSION` 语义与 MCP 工具完全一致。
+- 输出：按 150ms（canvas/hterm 300ms）轮询可见区快照，`ScreenPainter` 做行级 diff，只重绘变化的行；进入本地备用屏、关闭自动换行，光标位置取自 web 终端；文本先剥离 C0/C1 控制字符，页面内容无法向本地终端注入转义序列。
+- 输入：SSH 通道数据经 `StringDecoder` 解码后原样转发，分片上限 16 KiB；`SESSION_BUSY` / `RUN_UNCERTAIN` / `STALE_SESSION` 等错误以中文提示写回通道，不清屏、不断流。
+- 状态下发：bridge 在 `welcome` 后推送 `{type:'relayInfo', enabled, port, clients}`，启动 relay 后再广播一次；扩展缓存后在弹窗显示端口和命令。
+- 弹窗：显示 `ssh -p <port> relay@127.0.0.1`、复制命令/密码，以及 `wterm://connect?...`、`ssh://`、`xshell://`、`iterm2://` 深链接按钮。深链接只带主机元数据，不含密码，协议由本机工具决定是否注册。
+
+明确不做：颜色、鼠标上报、滚动历史、窗口尺寸同步；中转是文本与光标的镜像，不是 SSH 跳板或第二个 shell。
+
 ## 5. 关键不变量
 
 1. 同一终端同一时刻只有一个写者；结果未确认时禁止叠加写入（Ctrl+C 例外）。
@@ -240,7 +256,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 
 ### 6.1 单元测试
 
-`node --test tests/unit/*.test.mjs`，共 **130** 个用例：
+`node --test tests/unit/*.test.mjs`，共 **139** 个用例：
 
 | 文件 | 覆盖重点 |
 | --- | --- |
@@ -251,11 +267,13 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 | `runner.test.mjs` | R1/R2/R3/R5、超时、Ctrl+C、无重发、历史补读 |
 | `sessions.test.mjs` | 句柄签发、失效、保留/清理 |
 | `bridge-roles.test.mjs` | WebSocket 角色、消息上限、旧请求隔离 |
-| `config.test.mjs` | 配置缺失/损坏处理 |
+| `config.test.mjs` | 配置缺失/损坏处理、中转开关与端口校验 |
 | `manifest.test.mjs` | manifest 权限与版本约束 |
 | `redact.test.mjs` | URL/标题脱敏 |
 | `regex.test.mjs` | 正则预算、超时、非法模式 |
 | `tools.test.mjs` | 5 个工具、参数冲突、`actions`、`max_lines/max_bytes`、错误传播 |
+| `relay-screen.test.mjs` | 行级 diff、备用屏、缓冲区回看裁剪、控制字符剥离 |
+| `relay-ssh.test.mjs` | 真实 SSH 客户端连接中转：镜像、按键回传、错误密码、未知会话、用户名选会话 |
 
 ### 6.2 smoke
 
@@ -273,13 +291,13 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 | `e2e:page` | 真实 xterm.js 6：`window.term`/Vue expando 发现、包装器解码与 BEGIN/END、UTF-8、软折行合并、备用屏、重挂载后的新句柄、视口/历史/tail 边界、未知终端与方法报错 |
 | `e2e:canvas` | xcloud 风格逐字符 Canvas、CJK 宽字符、drawImage 滚动、hterm 影子行、只认 input 事件的终端、双输入框歧义拒绝与零按键 |
 | `e2e:grid` | 绑定列举/读屏/输入、诱饵面板与输入框隔离、无输入框拒绝、xterm 绑定不重复列举、多匹配选择器拒绝、点选根/输入框、Esc 取消/跳过 |
-| `e2e:ext` | 真实 Chrome 加载扩展：配置写入、站点注入、xterm/Canvas/DOM 网格全链路 `run_command`、`send_input`、`wait_for`、超时与中断、popup 内容与诊断、手动绑定点选与清除 |
+| `e2e:ext` | 真实 Chrome 加载扩展：配置写入、站点注入、xterm/Canvas/DOM 网格全链路 `run_command`、`send_input`、`wait_for`、超时与中断、popup 内容与诊断、手动绑定点选与清除、SSH 中转镜像与按键回传 |
 
 ### 6.4 打包与发布验收
 
 - `npm run package` 成功生成两个 ZIP 与 `SHA256SUMS.txt`。
 - 扩展 ZIP 仅 13 个文件：manifest、两个 HTML、5 个 dist 入口、3 个图标。
-- server ZIP 在隔离 `HOME` 下执行 `node dist/index.js`，成功监听桥并进入 MCP stdio。
+- server ZIP 在隔离 `HOME` 下执行 `node dist/index.js`，成功监听桥、启动 SSH 中转并进入 MCP stdio。
 - `v0.4.0` tag 与 GitHub Release 已推送，3 个资产上传成功（extension、server、checksums）。
 
 ### 6.5 复现命令

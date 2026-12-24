@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
+import nodePath from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
 import { Bridge } from './bridge.js';
+import { TerminalRelay } from './relay/server.js';
 import { registerTools } from './tools.js';
 
 // Single source of truth: packages/mcp-server/package.json (also shipped next to
@@ -33,6 +35,33 @@ if (mode === 'proxy') {
 }
 console.error(`[web-shell-mcp] config: ${path} — paste port + token into the extension popup settings`);
 
+// Loopback SSH relay: mirrors the first confirmed web terminal (or the session
+// named by the SSH username) to any local SSH client. Only the owner process
+// listens; proxies skip it because the owner already holds the port.
+let relay: TerminalRelay | null = null;
+if (mode === 'primary' && config.relayEnabled) {
+  relay = new TerminalRelay({
+    port: config.relayPort,
+    token: config.token,
+    hostKeyPath: nodePath.join(nodePath.dirname(path), 'relay_host_key'),
+    bridge,
+    log: (line) => console.error(`[web-shell-mcp] ${line}`),
+  });
+  try {
+    const info = await relay.start();
+    console.error(`[web-shell-mcp] ssh relay listening on ssh://relay@127.0.0.1:${info.port}`);
+  } catch (e: any) {
+    console.error(`[web-shell-mcp] ssh relay disabled: ${e?.message || e}`);
+    relay = null;
+  }
+} else if (mode === 'primary') {
+  console.error('[web-shell-mcp] ssh relay disabled by config (relayEnabled=false)');
+}
+bridge.setRelayInfo(() => relay?.info() ?? { enabled: false, port: config.relayPort, clients: 0 });
+// A browser may have connected between bridge start and relay start, so push
+// the final state instead of relying only on the welcome-time message.
+bridge.broadcastRelayInfo();
+
 const server = new McpServer(
   { name: 'web-shell-mcp', version: pkg.version ?? '0.0.0' },
   {
@@ -47,6 +76,9 @@ await server.connect(transport);
 console.error('[web-shell-mcp] MCP stdio ready');
 
 const shutdown = () => {
+  try {
+    relay?.stop();
+  } catch {}
   try {
     bridge.close();
   } catch {}
