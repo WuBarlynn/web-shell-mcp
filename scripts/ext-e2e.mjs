@@ -18,16 +18,16 @@ const chrome = process.env.CHROME || '/Applications/Google Chrome.app/Contents/M
 const extDir = path.join(root, 'packages/extension');
 const serverEntry = path.join(root, 'packages/mcp-server/dist/index.js');
 
-// Chrome's optional-permission bubble cannot be answered in headless mode, so
-// this E2E loads a copy of the extension whose manifest pre-grants the test
-// origin. The shipped manifest keeps optional_host_permissions with no static
-// content scripts; tests/unit/manifest.test.mjs guards that posture.
+// The shipped extension injects into every http/https page. The E2E copy narrows
+// both host permissions and content-script matches to the local test origin so
+// headless runs stay least-privilege; tests/unit/manifest.test.mjs guards the
+// shipped static-injection posture.
 const testExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsm-extcopy-'));
 fs.cpSync(extDir, testExtDir, { recursive: true });
 {
   const mf = JSON.parse(fs.readFileSync(path.join(testExtDir, 'manifest.json'), 'utf8'));
-  delete mf.optional_host_permissions;
   mf.host_permissions = ['http://127.0.0.1/*'];
+  for (const cs of mf.content_scripts || []) cs.matches = ['http://127.0.0.1/*'];
   fs.writeFileSync(path.join(testExtDir, 'manifest.json'), JSON.stringify(mf, null, 2) + '\n');
 }
 
@@ -740,7 +740,7 @@ try {
   }, 8000, 'popup shows the bound dom-grid terminal');
   assert(/Bastion E2E Grid Terminal/.test(popupGrid), 'popup lists manually bound terminal', popupGrid.slice(0, 700));
   assert(/当前页面/.test(popupText) && /探测到的终端/.test(popupText) && /设置/.test(popupText), 'popup shows page info, terminals section and settings', popupText.slice(0, 300));
-  assert(/站点授权/.test(popupText) && /授权本站点/.test(popupText), 'popup shows the site authorization section', popupText.slice(0, 300));
+  assert(/自动注入/.test(popupText) && !/授权本站点/.test(popupText) && !/未授权/.test(popupText), 'popup has no site authorization flow', popupText.slice(0, 400));
   assert(/手动绑定/.test(popupText) && /点选终端区域/.test(popupText), 'popup shows the manual binding section', popupText.slice(0, 400));
   assert(/诊断/.test(popupText) && /扩展 v\d+\.\d+\.\d+/.test(popupText), 'popup shows sanitized diagnostics', popupText.slice(-400));
   const prefill = await evalPopup(

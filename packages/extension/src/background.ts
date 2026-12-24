@@ -11,8 +11,6 @@ interface FrameConn {
   docId: string;
   /** Chrome's own document id for the sender, stored separately. */
   senderDocumentId: string;
-  /** Origin Chrome attributed to the sender (includes fallback for about:blank). */
-  senderOrigin: string;
   /** False until a hello carrying the document id has been received. */
   ready: boolean;
   url: string;
@@ -146,31 +144,10 @@ function bindingParamsFor(fc: FrameConn): any {
   };
 }
 
-// A revoked site must not keep a dormant binding that would silently reactivate
-// if the user grants the origin again later.
-async function pruneBindingsForPermissions(): Promise<void> {
-  try {
-    const perms = await chrome.permissions.getAll();
-    const origins = new Set(perms.origins || []);
-    const keep = bindings.filter((b) => {
-      try {
-        const u = new URL(b.origin);
-        return origins.has(`${u.protocol}//${u.hostname}/*`);
-      } catch {
-        return false;
-      }
-    });
-    if (keep.length !== bindings.length) {
-      bindings = keep;
-      await saveBindings();
-    }
-  } catch {}
-}
-
 async function startManualBinding(tabId: number): Promise<any> {
   const candidates = Array.from(frames.values()).filter((fc) => fc.tabId === tabId);
   if (!candidates.length) {
-    return { ok: false, error: '这个标签页还没有注入终端钩子：先在弹窗授权本站点并刷新页面。' };
+    return { ok: false, error: '这个标签页还没有注入终端钩子：确认页面是 http/https，然后刷新一次页面。' };
   }
   const attempts = candidates.map((fc) =>
     frameRpc(fc, 'pick', { step: 'root' }, 180000).then((r) => ({ fc, r }))
@@ -222,90 +199,17 @@ async function startManualBinding(tabId: number): Promise<any> {
   };
 }
 
-// Content scripts are only injected into origins the user explicitly approved
-// (optional_host_permissions + chrome.permissions.request in the popup). Nothing
-// is statically registered, so unauthorized sites get no hook, no scanning and
-// no Canvas patches.
-const SCRIPT_IDS = ['wsm-page-hook', 'wsm-content'];
+// The extension declares static content scripts for every http/https page, so
+// no per-site permission flow exists anymore. Remove scripts registered by older
+// versions (dynamic registration) to avoid double injection after an update.
+const LEGACY_SCRIPT_IDS = ['wsm-page-hook', 'wsm-content'];
 
-async function syncScripts(): Promise<void> {
+async function cleanupLegacyDynamicScripts(): Promise<void> {
   try {
-    const perms = await chrome.permissions.getAll();
-    const origins = (perms.origins || []).filter((o) => /^https?:\/\//.test(o));
     const registered = await chrome.scripting.getRegisteredContentScripts();
-    const ids = registered.map((s) => s.id).filter((id) => SCRIPT_IDS.includes(id));
+    const ids = registered.map((s) => s.id).filter((id) => LEGACY_SCRIPT_IDS.includes(id));
     if (ids.length) await chrome.scripting.unregisterContentScripts({ ids });
-    if (!origins.length) return;
-    await chrome.scripting.registerContentScripts([
-      {
-        id: 'wsm-page-hook',
-        matches: origins,
-        js: ['dist/page-hook.js'],
-        runAt: 'document_start',
-        allFrames: true,
-        matchOriginAsFallback: true,
-        world: 'MAIN',
-        persistAcrossSessions: true,
-      },
-      {
-        id: 'wsm-content',
-        matches: origins,
-        js: ['dist/content.js'],
-        runAt: 'document_start',
-        allFrames: true,
-        matchOriginAsFallback: true,
-        persistAcrossSessions: true,
-      },
-    ]);
-  } catch (e) {
-    console.warn('[web-shell-mcp] could not sync content scripts:', e);
-  }
-}
-
-/** True when a permission pattern like https://host/* still covers the frame. */
-function originAllowed(origins: string[], fc: FrameConn): boolean {
-  const candidates = [fc.senderOrigin, fc.url].filter(Boolean);
-  for (const raw of candidates) {
-    let url: URL;
-    try {
-      url = new URL(raw);
-    } catch {
-      continue;
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
-    if (
-      origins.some((p) => {
-        const m = /^(https?):\/\/([^/]+)\/\*$/.exec(p);
-        return !!m && `${m[1]}:` === url.protocol && m[2] === url.hostname;
-      })
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Revoke and forget only the frames that lost their permission. */
-async function revokeUnpermittedFrames(): Promise<void> {
-  let origins: string[] = [];
-  try {
-    const perms = await chrome.permissions.getAll();
-    origins = (perms.origins || []).filter((o) => /^https?:\/\//.test(o));
-  } catch {
-    return;
-  }
-  for (const [key, fc] of Array.from(frames.entries())) {
-    if (originAllowed(origins, fc)) continue;
-    try {
-      fc.port.postMessage({ type: 'revoke' });
-    } catch {}
-    for (const p of fc.pending.values()) {
-      clearTimeout(p.timer);
-      p.reject(new Error('STALE_SESSION: this site lost its permission; call list_sessions again after re-authorizing'));
-    }
-    fc.pending.clear();
-    if (frames.get(key) === fc) frames.delete(key);
-  }
+  } catch {}
 }
 
 function frameRpc(fc: FrameConn, method: string, params: any, timeoutMs: number): Promise<any> {
@@ -491,7 +395,6 @@ chrome.runtime.onConnect.addListener((port) => {
     frameId,
     docId: '',
     senderDocumentId: String((port.sender as any)?.documentId || ''),
-    senderOrigin: String((port.sender as any)?.origin || ''),
     ready: false,
     url: port.sender?.url || '',
     title: '',
@@ -658,19 +561,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.bindings) void loadBindings();
 });
 
-chrome.permissions.onAdded.addListener(() => {
-  void syncScripts();
-});
-chrome.permissions.onRemoved.addListener(() => {
-  void revokeUnpermittedFrames();
-  void syncScripts();
-  void pruneBindingsForPermissions();
-});
 chrome.runtime.onInstalled.addListener(() => {
-  void syncScripts();
+  void cleanupLegacyDynamicScripts();
 });
 chrome.runtime.onStartup.addListener(() => {
-  void syncScripts();
+  void cleanupLegacyDynamicScripts();
 });
 
 // MV3 keepalive: WS traffic extends the service-worker lifetime on Chrome 116+;
@@ -688,5 +583,5 @@ setInterval(() => {
 
 void loadCfg().then(() => connect());
 void loadBindings();
-void syncScripts();
+void cleanupLegacyDynamicScripts();
 })();

@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.4.0**（2026-12-23）
+- 版本：**v0.5.0**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.4.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.4.0)
+- 发布：[v0.5.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.5.0)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -15,7 +15,7 @@ Web Shell MCP 让 MCP 客户端（AI）操作用户**已打开、已登录、已
 - 只提供 5 个 MCP 工具：`list_sessions`、`read_screen`、`run_command`、`send_input`、`wait_for`。
 - 不接管业务 WebSocket、登录态或厂商私有协议；不读取或转存凭据。
 - 不按域名或产品名直接宣布兼容；无真实样本的组合在文档中保持 U（未测试）。
-- 未授权页面零注入、零扫描、零 Canvas 补丁。
+- 所有 http/https 页面自动注入与扫描；页面数据不能改变扩展权限，手动绑定与命令写入仍需用户确认。
 - 命令结果不确定时禁止自动重发，必须人工核实。
 
 当前分层：
@@ -39,12 +39,12 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.4.0.zip` | 39 KB | `c9dd939b519930c773ffb1ffe2cdb6370a33f033c5f2211e5b684fde3e7f1b9d` |
-| `web-shell-mcp-server-v0.4.0.zip` | 5.7 MB | `edfe164747d136b7b2396b7ec8cb29e6cd4deb59ea6465bd1a7e168c3809e3d9` |
+| `web-shell-mcp-extension-v0.5.0.zip` | 38 KB | `9ad7e078cdec3e2ff2b2e7f47e903e41f21167b87719c5df60a3c887b205c6c0` |
+| `web-shell-mcp-server-v0.5.0.zip` | 5.8 MB | `3639972cb618fc356241a6bd5b63755a615ba56f32ece67650d1c23f8340e9c6` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.4.0`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.5.0`。
 
 ### 2.2 验证结果
 
@@ -84,6 +84,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.3.2 | `3361bd7` | R04–R05：直接输入写锁、仅 read_screen 核实、Shell 确认门 |
 | v0.3.3 | `f41f96a` | R06–R11：tail 读取、预算收敛、F 键/CRLF/actions、raw 输出、撤权/SPA、桥隔离、干净构建 |
 | v0.4.0 | 本次发布 | 安全加固版本、CI 与发布产物 |
+| v0.5.0 | 本次发布 | 按用户要求取消逐站点授权：所有 http/https 页面静态注入并自动检测 |
 
 ## 4. 开发内容
 
@@ -129,9 +130,9 @@ PowerShell profile（`powershell.ts`，实验性）：
 - **多客户端**：同一端口只有一个 owner；其他 server 以 proxy 接入并转发整次运行；owner 退出后 proxy 接管端口，旧请求不会发给新连接。
 - **断线处理**：content 使用退避重连并重新登记；旧 Port 只有在仍是当前连接时才删除；后台 pending 随连接一起清理。
 
-### 4.3 站点授权、安全与隐私
+### 4.3 自动注入、安全与隐私
 
-- **可选权限**：manifest 使用 `optional_host_permissions`，不再静态匹配全部网址；用户从弹窗授权具体来源后，后台才动态注册 `page-hook`（MAIN）与 `content`（isolated）两段脚本。
+- **静态注入（v0.5.0 起）**：manifest 声明 `http://*/*` 与 `https://*/*` 的 `host_permissions` 和两条 `content_scripts`（page-hook MAIN、content isolated，`document_start`、`all_frames`），安装/更新后自动检测所有标签页；旧版本动态注册的脚本在启动时清理。
 - **撤销**：撤销授权立即向已注入 frame 发送 `revoke` 并断开端口；未来不再注入；已执行的脚本需刷新页面才彻底移除。
 - **消息边界**：content 与 MAIN 通过同页 `postMessage` 传递固定方法；页面数据一律视为不可信，不能触发特权操作；后台校验请求方向、负载和大小。
 - **桥安全**：token 握手绑定 WebSocket 角色（浏览器/peer），限制消息长度与并发；未配对或角色不符不改变任务状态；不同协议版本不静默降级。
@@ -183,7 +184,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 - 选择器最多 8 层、400 字符，只允许标签名、稳定 id/类名、`data-testid`、`:nth-of-type`；含长数字或哈希的 id/类名会被剔除。
 - 选择器必须唯一匹配；否则拒绝绑定与读取，不回退到全页猜测。
 - 绑定按“站点来源 + 规范化文档路径”精确匹配（`/grid` 不会命中 `/grid2`）；路径变化视为未绑定。
-- 每个文档路径一条绑定，全局最多 50 条；撤销站点授权时清理该来源绑定。
+- 每个文档路径一条绑定，全局最多 50 条；可在弹窗清除。
 - 只保存选择器、来源路径和时间，不保存终端文本；诊断与日志同样不含页面内容。
 - 未绑定输入框时写入返回 `INPUT_AMBIGUOUS`，不会按键到搜索框、登录框等其它控件。
 
@@ -213,7 +214,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 弹窗提供：
 
 - 桥接状态、当前页面信息、注入框架数与终端数。
-- 站点授权/撤销。
+- 手动绑定与「确认可写」。
 - 手动绑定：开始点选、清除、绑定状态。
 - 终端列表：模式标签（`instance/dom/canvas/hterm/dom-grid`）、id、尺寸、`alt`/`hidden`。
 - 诊断：扩展版本、注入框架数、终端模式统计、上次失败的方法与错误码。
@@ -226,7 +227,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 1. 同一终端同一时刻只有一个写者；结果未确认时禁止叠加写入（Ctrl+C 例外）。
 2. 命令从不自动重发；超时/断线/取消未确认只报告 `delivery` 与 `timed_out`。
 3. 只有完整记录才算完成；半截 `E:1`、旧 runId、回显都不完成运行。
-4. 未授权站点无注入、无扫描、无 Canvas 补丁；页面数据不能改变授权。
+4. 所有 http/https 页面自动注入；页面数据不能改变扩展权限，写入仍受确认与写锁约束。
 5. 未知状态保持 `unknown`，不转换为 `false` 或成功。
 6. 输入必须绑定唯一目标；模糊、密码、禁用、只读、隐藏字段一律拒绝。
 7. 读屏有界：视口只读所需行，历史有上限，截断必须可见。
@@ -367,7 +368,7 @@ docs/                      交接书与本总结
 
 ## 10. v0.4.0 安全加固（R01–R11）
 
-针对 v0.3.0 复测报告逐项整改，先加可失败回归再修改，保持五个工具与按站点授权不变。
+针对 v0.3.0 复测报告逐项整改，先加可失败回归再修改，保持五个工具不变（v0.5.0 起按用户要求取消逐站点授权，改为所有 http/https 页面自动注入）。
 
 | 编号 | 问题 | 实现与证据 |
 | --- | --- | --- |
@@ -389,14 +390,14 @@ docs/                      交接书与本总结
 
 扩展：
 
-1. 下载 `web-shell-mcp-extension-v0.4.0.zip` 并解压。
+1. 下载 `web-shell-mcp-extension-v0.5.0.zip` 并解压。
 2. Chrome/Edge ≥ 120 打开 `chrome://extensions`，开启开发者模式，加载已解压的扩展。
 3. 打开目标终端页 → 弹窗「授权本站点」→ 刷新页面。
 
 server：
 
-1. 下载 `web-shell-mcp-server-v0.4.0.zip` 并解压。
-2. `node web-shell-mcp-server-v0.4.0/dist/index.js`（Node.js ≥ 20）。
+1. 下载 `web-shell-mcp-server-v0.5.0.zip` 并解压。
+2. `node web-shell-mcp-server-v0.5.0/dist/index.js`（Node.js ≥ 20）。
 3. 首次运行生成 `~/.web-shell-mcp/config.json`，把 port/token 填入扩展弹窗设置。
 
 MCP 客户端配置示例：
@@ -406,7 +407,7 @@ MCP 客户端配置示例：
   "mcpServers": {
     "web-shell": {
       "command": "node",
-      "args": ["/解压目录/web-shell-mcp-server-v0.4.0/dist/index.js"]
+      "args": ["/解压目录/web-shell-mcp-server-v0.5.0/dist/index.js"]
     }
   }
 }

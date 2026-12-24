@@ -16,23 +16,16 @@
   const msgEl = $('msg');
   const refreshEl = $('refresh') as HTMLButtonElement;
   const optionsEl = $('options') as HTMLButtonElement;
-  const siteEl = $('site');
-  const siteStateEl = $('site-state');
-  const grantEl = $('grant') as HTMLButtonElement;
-  const revokeEl = $('revoke') as HTMLButtonElement;
   const bindingStateEl = $('binding-state');
   const bindStartEl = $('bind-start') as HTMLButtonElement;
   const bindClearEl = $('bind-clear') as HTMLButtonElement;
 
-  let sitePattern: string | null = null;
-  let siteLabel = '';
-  let siteGranted = false;
   let currentTabId: number | null = null;
   let currentPrefix = '';
   let hasBinding = false;
 
   function updateBindButtons(): void {
-    bindStartEl.disabled = !siteGranted || !currentPrefix;
+    bindStartEl.disabled = !currentPrefix;
     bindClearEl.disabled = !currentPrefix || !hasBinding;
   }
 
@@ -175,75 +168,6 @@
     }
   }
 
-  function patternFor(url: string): { pattern: string; label: string } | null {
-    try {
-      const u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      // Chrome match patterns do not take a port; the pattern covers all ports.
-      return { pattern: `${u.protocol}//${u.hostname}/*`, label: `${u.protocol}//${u.host}` };
-    } catch {
-      return null;
-    }
-  }
-
-  function renderSite(granted: boolean | null, note?: string): void {
-    siteGranted = granted === true;
-    siteEl.textContent = siteLabel || '当前页面不支持站点授权（仅 http/https）';
-    siteEl.title = siteEl.textContent;
-    const state = granted === null ? '未授权（不注入任何脚本）' : granted ? '已授权：本页会注入终端钩子' : '未授权（不注入任何脚本）';
-    siteStateEl.textContent = note || state;
-    grantEl.disabled = !sitePattern || granted === true;
-    revokeEl.disabled = !sitePattern || granted !== true;
-    updateBindButtons();
-  }
-
-  function refreshSite(): void {
-    try {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const t = tabs && tabs[0];
-        const site = t?.url ? patternFor(t.url) : null;
-        sitePattern = site ? site.pattern : null;
-        siteLabel = site ? site.label : '';
-        if (!sitePattern) {
-          renderSite(null);
-          return;
-        }
-        chrome.permissions.contains({ origins: [sitePattern] }, (granted) => {
-          if (chrome.runtime.lastError) {
-            renderSite(null, '无法读取授权状态：' + chrome.runtime.lastError.message);
-            return;
-          }
-          renderSite(!!granted);
-        });
-      });
-    } catch {
-      renderSite(null);
-    }
-  }
-
-  grantEl.addEventListener('click', () => {
-    if (!sitePattern) return;
-    // Must be called from this click handler so the user gesture is preserved.
-    chrome.permissions.request({ origins: [sitePattern] }, (granted) => {
-      if (chrome.runtime.lastError) {
-        renderSite(null, '授权失败：' + chrome.runtime.lastError.message);
-        return;
-      }
-      renderSite(!!granted, granted ? '已授权，请刷新页面以注入终端钩子' : '未授权');
-    });
-  });
-
-  revokeEl.addEventListener('click', () => {
-    if (!sitePattern) return;
-    chrome.permissions.remove({ origins: [sitePattern] }, (removed) => {
-      if (chrome.runtime.lastError) {
-        renderSite(true, '撤销失败：' + chrome.runtime.lastError.message);
-        return;
-      }
-      renderSite(removed ? false : true, removed ? '已撤销；已打开的页面需刷新才会停止注入' : '撤销未生效');
-    });
-  });
-
   bindStartEl.addEventListener('click', () => {
     if (currentTabId == null || !currentPrefix) return;
     renderBinding(hasBinding ? { pathPrefix: currentPrefix, input: false } : null, '已开始：请在页面上点选终端输出区域（Esc 取消）');
@@ -290,7 +214,6 @@
         refreshBinding();
       });
     } catch {}
-    refreshSite();
     try {
       chrome.runtime.sendMessage({ type: 'popup' }, (d: PopupData) => {
         if (chrome.runtime.lastError || !d) return;

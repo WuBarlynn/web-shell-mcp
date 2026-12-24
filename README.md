@@ -32,7 +32,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - **配对**：server 首次运行生成 `~/.web-shell-mcp/config.json`（port + token）；扩展弹窗的「设置」填入同一组值。
 - **多客户端**：同一端口只有一个 server 进程当 owner；其它 MCP 客户端再拉起 server 时自动以 proxy 身份接入同一个 bridge（工具照常可用），owner 退出后 proxy 会自动接管端口，浏览器无缝重连。
 - **会话句柄与独占写入**：`list_sessions` 返回不透明句柄（`s_...`），由 owner 映射到 `浏览器连接 + tab + frame + documentId + 终端实例`；同一终端重复列举得到同一句柄，导航/重载/终端实例替换后旧句柄返回 `STALE_SESSION`。`run_command` 与 `send_input` 都走 owner 的同一终端写锁：同一时刻只有一个写者，其它进程/客户端得到 `SESSION_BUSY`，Ctrl+C 也受同一把锁约束。超时或送达未知的运行进入待核实状态；只有显式 `read_screen` 能解除，`wait_for`、普通快照、重列举和诊断都不能替代核实。
-- **站点授权（可选权限）**：manifest 不再静态注入任何脚本，也不申请全站 host 权限。用户打开目标终端页 → 点击扩展图标 → 「授权本站点」（`optional_host_permissions` + `chrome.permissions.request`），后台才为该来源动态注册 page-hook/content 两段脚本。未授权站点无注入、无扫描、无 Canvas 补丁；撤销授权后已注入页面立即断开端口（需刷新才彻底移除已执行的补丁）。
+- **自动注入**：manifest 静态声明所有 http/https 页面的 page-hook（MAIN）与 content（isolated）脚本（`document_start`、`all_frames`），安装/更新后自动检测，无需逐站点授权；旧版本动态注册的脚本会在启动时清理。页面本身仍不能提升权限或伪造会话；手动绑定仍需用户在弹窗点选。扩展更新前已打开的页面请刷新一次。
 - **协议协商**：扩展与 server 的 `hello/welcome` 交换 `proto` 与 `features`。旧扩展（proto 1）仍可读屏和运行命令（回落到 3 段内部 key、无 `lines` 元数据），但 `list_sessions` 会标注 `warnings: EXTENSION_OUTDATED`；server 与扩展请成对升级。
 - **终端发现**：xterm 实例从元素向上/向对象图做有预算上限的 BFS 并校验 `element` 归属（多终端互不串台）；canvas 终端以「文字量 + 重绘次数 + 画布尺寸」阈值过滤，避免误报图表；hterm 直接按 `<x-screen>` 抓。
 - **iframe**：`all_frames` + `match_about_blank` + `match_origin_as_fallback`，覆盖 `about:blank`/`srcdoc`/`blob:` 内嵌终端（很多堡垒机把终端放在动态 iframe 里）。
@@ -59,7 +59,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 页面没有 xterm/canvas/hterm 可识别组件、但确实用普通 DOM 渲染终端时，用弹窗手动绑定，不需要写规则或自定义 JS：
 
-1. 先授权站点并刷新页面；打开弹窗，在「手动绑定」里点「点选终端区域」。
+1. 打开要绑定的页面（安装或更新扩展后先刷新一次）；打开弹窗，在「手动绑定」里点「点选终端区域」。
 2. 页面上出现提示条；点击终端输出区域（点击某一行会自动扩展到包含多行的面板），Esc 取消。
 3. 接着点击终端的输入框（如隐藏 textarea），Esc 跳过输入框（只读屏）。
 4. 重新打开弹窗可看到绑定状态；`list_sessions` 会出现 `mode=dom-grid` 的会话。先用 `read_screen` 确认内容，再到弹窗点「确认可写」，之后 `send_input` / `run_command` 与其它模式一致。
@@ -69,7 +69,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 - 只读当前 DOM 已渲染的文本行（块级元素分行、保留行内空格与空行），没有 scrollback、光标和备用屏状态；已知状态报 `screen=unknown`，不猜。
 - 选择器最多 8 层、400 字符，只允许标签名、稳定 id/类名、`data-testid` 与 `:nth-of-type`；含长数字/哈希的 id 与类名会被剔除。匹配数不为 1 时拒绝绑定和读取，不会退化成全页猜测。
 - 输入只发往已绑定的输入框；未绑定输入框时 `send_input` / `run_command` 返回 `INPUT_AMBIGUOUS`，不会按键到页面上的搜索框、登录框等其它控件。
-- 绑定按站点来源 + 页面路径保存（`chrome.storage.local`），页面路径变化后视为未绑定，需要重新点选；撤销站点授权时一并删除该来源的绑定。
+- 绑定按站点来源 + 页面路径保存（`chrome.storage.local`），页面路径变化后视为未绑定，需要重新点选；可在弹窗「清除绑定」删除。
 - 只保存选择器、来源路径和时间，不保存任何终端文本或页面内容。
 
 ## 安装
@@ -96,7 +96,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 配对：客户端启动一次 server 后生成 `~/.web-shell-mcp/config.json`（含 `port`、`token`）；点击扩展图标，在弹出的窗口「设置」区填入 `port` 和 `token` 保存，状态点变绿（`已连接 127.0.0.1:<port>`）即成功。
 
-**站点授权（必须）**：打开要操作的堡垒机/终端标签页 → 点击扩展图标 → 在「站点授权」里点 **授权本站点** → 按提示刷新页面。未授权的网站不会注入任何脚本，`list_sessions` 也看不到那里的终端。之后让 AI 调 `list_sessions`。
+**自动检测（无需授权）**：安装/更新扩展后，打开或刷新任意 http/https 终端页；扩展会在 `document_start` 注入并自动识别终端。点击图标可查看探测结果；之后让 AI 调 `list_sessions`。
 
 ### 源码构建（开发）
 
@@ -121,7 +121,7 @@ npm run build
 
 3. 客户端启动一次 server 后，`~/.web-shell-mcp/config.json` 会生成（含 `port`、`token`）。
 4. 点击工具栏扩展图标，在弹窗「设置」里（或选项页）粘贴 `port` 和 `token` 保存，状态点变绿即配对成功。
-5. 打开堡垒机终端页 → 点击扩展图标 → 「授权本站点」→ 刷新页面。
+5. 打开堡垒机终端页（安装/更新扩展后刷新一次）→ 点击扩展图标确认已探测到终端。
 6. 让 AI 调 `list_sessions`。
 
 打包发布产物：`npm run package`（输出到 `dist-release/`）。
@@ -182,7 +182,8 @@ npm run build
 - xterm DOM 兜底模式没有光标、没有 scrollback；后台标签页里 xterm DOM 渲染器可能不刷新导致抓屏滞后——实例模式不受影响。
 - MV3 service worker 靠 WebSocket 心跳 + 重连保活，server 未启动时扩展每 2 秒重试。
 - 修改 `packages/extension` 代码后需 `npm run build` 并在 `chrome://extensions` 里点重新加载（`manifest.json` 需要 Chrome/Edge ≥ 120）。
-- 站点授权在页面加载时生效：先授权再打开/刷新目标页；如果先打开了页面才授权，需要刷新一次才能发现终端。撤销授权后建议刷新页面以移除已执行的 Canvas 补丁。
+- 扩展在页面 `document_start` 自动注入所有 http/https 标签页与 iframe；安装或更新扩展前已打开的页面需要刷新一次才能获得脚本。
+- 手动绑定只保存结构选择器与页面路径，不保存终端文本；`run_command` 仍需用户在弹窗确认「可写」。如只希望检测固定几台堡垒机，可在 `manifest.json` 里收窄 `host_permissions` 与 `content_scripts.matches` 后重新构建。
 
 ## 安全
 
@@ -190,7 +191,7 @@ npm run build
 - 配置只在**文件不存在**时生成；文件损坏、JSON 非法或字段无效会直接报错退出，不会静默重建 token 让你重配对。首次创建使用独占写，多个 server 同时启动不会互相覆盖。
 - `list_sessions` 默认只返回来源信息：URL 去掉查询串、片段和用户信息（保留 scheme/host/port/path），标题折叠空白并限长。
 - 输入绑定只在终端自身面板内寻找唯一的隐藏输入框；出现多个无法区分的候选时返回 `INPUT_AMBIGUOUS` 并拒绝发送，绝不回退到整页搜索框/登录框。
-- 扩展默认不申请任何站点权限（`optional_host_permissions: <all_urls>`），由用户在弹窗逐站点授权；撤销授权后已打开页面上的已执行补丁要刷新才会消失，但数据通道会立即断开。如只使用固定几台堡垒机，也可以在 `manifest.json` 里把 `optional_host_permissions` 收窄到对应域名。
+- 扩展默认申请所有 http/https 页面的注入权限，这是自动检测的必要条件；只应从可信来源安装构建产物。更新扩展后建议刷新已打开的终端页，以加载新的 page hook 并清理旧动态脚本。
 - 建议客户端侧按需确认高危命令；所有经桥的命令天然出现在终端回显里，便于审计。
 
 ## 测试
