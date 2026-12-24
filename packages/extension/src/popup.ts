@@ -25,7 +25,7 @@
   let hasBinding = false;
 
   function updateBindButtons(): void {
-    bindStartEl.disabled = !currentPrefix;
+    bindStartEl.disabled = currentTabId == null;
     bindClearEl.disabled = !currentPrefix || !hasBinding;
   }
 
@@ -51,7 +51,7 @@
     try {
       chrome.runtime.sendMessage({ type: 'bindingStatus', url: currentPrefix }, (r: any) => {
         if (chrome.runtime.lastError || !r) return;
-        renderBinding(r.binding || null);
+        renderBinding(r.binding || null, r.lastBindingError ? `上次绑定失败：${r.lastBindingError}` : undefined);
       });
     } catch {}
   }
@@ -112,7 +112,15 @@
     diagEl.textContent = `扩展 v${version} · 注入 ${(d.frames || []).length} 个框架 · 终端 ${total}（${modeText}） · 上次失败：${failure}`;
     termList.textContent = '';
     if (!total) {
-      termList.appendChild(el('div', 'empty', d.frames.length ? '未探测到终端。打开堡垒机会话页后会自动出现。' : '等待页面加载…'));
+      termList.appendChild(
+        el(
+          'div',
+          'empty',
+          d.frames.length
+            ? '未探测到终端。打开堡垒机会话页后会自动出现。'
+            : '尚未注入页面：刷新目标页；若仍为 0，请在 edge://extensions 把本扩展的站点访问设为「在所有网站上」。'
+        )
+      );
       return;
     }
     frames.sort((a, b) => a.tabId - b.tabId || a.frameId - b.frameId);
@@ -170,15 +178,20 @@
 
   bindStartEl.addEventListener('click', () => {
     if (currentTabId == null || !currentPrefix) return;
+    bindStartEl.disabled = true;
+    bindStartEl.textContent = '等待页面点选…';
     renderBinding(hasBinding ? { pathPrefix: currentPrefix, input: false } : null, '已开始：请在页面上点选终端输出区域（Esc 取消）');
     try {
       chrome.runtime.sendMessage({ type: 'startBinding', tabId: currentTabId }, (r: any) => {
+        bindStartEl.textContent = '点选终端区域';
+        bindStartEl.disabled = false;
         if (chrome.runtime.lastError || !r) return;
         if (r.ok) {
           const rows = r.binding?.rows ? `，${r.binding.rows} 行` : '';
           renderBinding({ pathPrefix: r.binding?.pathPrefix, input: !!r.binding?.input }, `绑定成功${rows}${r.binding?.input ? '，输入框已绑定' : '，仅读屏'}`);
         } else {
-          renderBinding(null, '绑定失败：' + (r.error || '未知错误'));
+          const err = String(r.error || '未知错误');
+          renderBinding(null, /^已取消/.test(err) ? err : '绑定失败：' + err);
         }
         refresh();
       });

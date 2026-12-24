@@ -674,6 +674,22 @@ try {
     return findSessionByUrl(r.content[0].text, '/grid2', 'dom-grid') ? null : 'gone';
   }, 8000, 'cleared binding stops listing the terminal');
 
+  // ---------- Esc cancels an active pick and removes the overlay ----------
+  // Regression: the cleanup path used to set `done` before removing the shadow
+  // host, so Escape rejected the pick but left the overlay and listeners up.
+  const cancelFlow = evalOpt(`new Promise((res) => chrome.runtime.sendMessage({ type: 'startBinding', tabId: ${g2TabId} }, (r) => res(r)))`);
+  await sleep(500);
+  assert((await evalG2(`!!document.getElementById('__wsm_pick_host')`)) === true, 'pick overlay is shown on the page');
+  await evalG2(`document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })), 'body'`);
+  await sleep(200);
+  const afterBody = await evalOpt(`new Promise((res) => chrome.runtime.sendMessage({ type: 'bindingStatus', url: ${JSON.stringify(grid2Url)} }, (r) => res(r)))`);
+  assert(afterBody && afterBody.binding === null, 'clicking the page background does not save a body-wide binding', afterBody);
+  assert((await evalG2(`!!document.getElementById('__wsm_pick_host')`)) === true, 'overlay stays up after a rejected background click');
+  await evalG2(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), 'esc'`);
+  const cancelResult = await cancelFlow;
+  assert(cancelResult && cancelResult.ok === false && /已取消点选/.test(cancelResult.error || ''), 'Escape cancels the pick', cancelResult);
+  assert((await evalG2(`document.getElementById('__wsm_pick_host') === null`)) === true, 'Escape removes the pick overlay');
+
   // ---------- R01: navigation retires the previous document handle ----------
   const staleTarget = await cdpSend('Target.createTarget', { url: pageUrl + 'stale' });
   const staleSid = await waitFor(async () => {

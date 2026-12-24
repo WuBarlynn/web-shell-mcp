@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.5.0**（2026-12-24）
+- 版本：**v0.5.1**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.5.0 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.5.0)
+- 发布：[v0.5.1 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.5.1)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -39,12 +39,12 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.5.0.zip` | 38 KB | `9ad7e078cdec3e2ff2b2e7f47e903e41f21167b87719c5df60a3c887b205c6c0` |
-| `web-shell-mcp-server-v0.5.0.zip` | 5.8 MB | `3639972cb618fc356241a6bd5b63755a615ba56f32ece67650d1c23f8340e9c6` |
+| `web-shell-mcp-extension-v0.5.1.zip` | 38 KB | `dacb6a66ec50e9dfc88f52a08bc7b2569b2598aba77b26b0ec5ddd7f221b49ad` |
+| `web-shell-mcp-server-v0.5.1.zip` | 5.7 MB | `adb16c6912b770f88aefbd308b85f3b2a0f9d7da10dff1590d0a42f01c713051` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.5.0`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.5.1`。
 
 ### 2.2 验证结果
 
@@ -55,7 +55,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | `e2e:page` | 通过 | 真实 xterm.js 6 页面：实例发现、完成标记、视口/历史/tail、重挂载、同节点实例替换、单次派发、确认代次 |
 | `e2e:canvas` | 通过 | Canvas2D 复刻页、hterm 影子 DOM、input-event 终端、输入面板边界、F1/CRLF/取消、结构化动作、drawImage 偏移与尺寸重置 |
 | `e2e:grid` | 通过 | 手动绑定读取/输入、诱饵隔离、选择器唯一性、点选与 Esc |
-| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：授权、确认可写、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除、导航失效、SPA 路径变化 |
+| `e2e:ext` | 通过 | 真实 Chrome 扩展全链路：自动注入、确认可写、xterm/Canvas/DOM 网格、popup、诊断、绑定点选与清除、Esc 取消与整页背景拒绝、导航失效、SPA 路径变化 |
 
 完整命令：`npm test`（build + 单元 + smoke + 4 个浏览器套件）。
 
@@ -85,6 +85,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.3.3 | `f41f96a` | R06–R11：tail 读取、预算收敛、F 键/CRLF/actions、raw 输出、撤权/SPA、桥隔离、干净构建 |
 | v0.4.0 | 本次发布 | 安全加固版本、CI 与发布产物 |
 | v0.5.0 | 本次发布 | 按用户要求取消逐站点授权：所有 http/https 页面静态注入并自动检测 |
+| v0.5.1 | 本次发布 | 修复手动绑定：`activeTab` 读取当前标签、页面钩子预检、失败原因持久显示、Esc 真正取消并移除覆盖层、拒绝整页背景选择 |
 
 ## 4. 开发内容
 

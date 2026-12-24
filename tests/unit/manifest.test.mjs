@@ -32,8 +32,11 @@ test('broad host access is declared without an optional per-site flow', () => {
   assert.equal(manifest.optional_host_permissions, undefined);
 });
 
-test('storage and legacy script cleanup permissions are present', () => {
+test('storage, activeTab and legacy script cleanup permissions are present', () => {
   assert.ok(manifest.permissions.includes('storage'));
+  // activeTab lets the popup read the active tab URL even when Edge restricts
+  // the extension's site access setting.
+  assert.ok(manifest.permissions.includes('activeTab'));
   // scripting is only needed to unregister scripts registered by older versions.
   assert.ok(manifest.permissions.includes('scripting'));
 });

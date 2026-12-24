@@ -63,6 +63,8 @@ interface StoredBinding {
 
 const MAX_BINDINGS = 50;
 let bindings: StoredBinding[] = [];
+// Last manual-binding failure, shown in the popup instead of failing silently.
+let lastBindingError = '';
 // Local writes invalidate storage reads that started earlier; otherwise an
 // in-flight reload could resurrect a binding we just cleared.
 let bindingsWriteSeq = 0;
@@ -145,27 +147,71 @@ function bindingParamsFor(fc: FrameConn): any {
 }
 
 async function startManualBinding(tabId: number): Promise<any> {
+  lastBindingError = '';
   const candidates = Array.from(frames.values()).filter((fc) => fc.tabId === tabId);
   if (!candidates.length) {
-    return { ok: false, error: '这个标签页还没有注入终端钩子：确认页面是 http/https，然后刷新一次页面。' };
+    lastBindingError = '这个标签页还没有注入终端钩子：确认页面是 http/https，刷新页面；若仍无效，请在 edge://extensions 把本扩展的站点访问设为「在所有网站上」。';
+    return { ok: false, error: lastBindingError };
   }
-  const attempts = candidates.map((fc) =>
-    frameRpc(fc, 'pick', { step: 'root' }, 180000).then((r) => ({ fc, r }))
-  );
-  let winner: { fc: FrameConn; r: any };
-  try {
-    winner = await Promise.any(attempts);
-  } catch {
-    return { ok: false, error: '没有页面完成点选（已取消、超时或页面已关闭）。' };
-  }
+  // Verify the MAIN-world hook answers before starting a long pick. A stale
+  // page can have a content script but no page hook, which would otherwise
+  // leave the popup waiting for minutes with no overlay.
+  const responsive: FrameConn[] = [];
   for (const fc of candidates) {
-    if (fc === winner.fc) continue;
     try {
-      void frameRpc(fc, 'cancelPick', {}, 3000).catch(() => {});
+      const bp = bindingParamsFor(fc);
+      await frameRpc(fc, 'list', bp ? { binding: bp } : {}, 1500);
+      responsive.push(fc);
     } catch {}
   }
+  if (!responsive.length) {
+    lastBindingError = '页面钩子未就绪：刷新目标页面后再试。';
+    return { ok: false, error: lastBindingError };
+  }
+  const attempts = responsive.map((fc) =>
+    frameRpc(fc, 'pick', { step: 'root' }, 180000).then((r) => ({ fc, r }))
+  );
+  // First outcome settles the whole pick. Promise.any would keep waiting while
+  // any frame is still picking, so pressing Esc in one frame would look like it
+  // did nothing. A rejection cancels the overlays in the remaining frames.
+  let failureMessage = '';
+  const winner = await new Promise<{ fc: FrameConn; r: any } | null>((resolve) => {
+    let settled = false;
+    for (const p of attempts) {
+      p.then(
+        (v) => {
+          if (settled) return;
+          settled = true;
+          resolve(v);
+        },
+        (e: any) => {
+          if (settled) return;
+          settled = true;
+          failureMessage = String(e?.message || e);
+          resolve(null);
+        }
+      );
+    }
+  });
+  if (!winner) {
+    for (const fc of responsive) void frameRpc(fc, 'cancelPick', {}, 3000).catch(() => {});
+    if (/^PICK_CANCELLED/.test(failureMessage)) {
+      // A user cancel is not a stored failure: the popup reports it directly.
+      return { ok: false, error: '已取消点选，未保存绑定。' };
+    }
+    lastBindingError = '没有页面完成点选（超时或页面已关闭）。';
+    return { ok: false, error: lastBindingError };
+  }
+  for (const fc of responsive) {
+    if (fc === winner.fc) continue;
+    void frameRpc(fc, 'cancelPick', {}, 3000).catch(() => {});
+  }
+  const fail = (message: string) => {
+    lastBindingError = message;
+    return { ok: false, error: message };
+  };
   const readSelector = String(winner.r?.selector || '');
-  if (!isValidSelector(readSelector)) return { ok: false, error: '点选没有返回可用的选择器，未保存绑定。' };
+  if (!isValidSelector(readSelector)) return fail('点选没有返回可用的选择器，未保存绑定。');
   let inputSelector: string | null = null;
   try {
     const r = await frameRpc(winner.fc, 'pick', { step: 'input' }, 180000);
@@ -175,7 +221,7 @@ async function startManualBinding(tabId: number): Promise<any> {
     inputSelector = null;
   }
   const pathPrefix = cleanDocumentUrl(winner.fc.url);
-  if (!pathPrefix) return { ok: false, error: '无法确定当前页面的地址，未保存绑定。' };
+  if (!pathPrefix) return fail('无法确定当前页面的地址，未保存绑定。');
   const binding = sanitizeBinding({
     version: 1,
     origin: new URL(pathPrefix).origin,
@@ -184,11 +230,12 @@ async function startManualBinding(tabId: number): Promise<any> {
     input: inputSelector ? { selector: inputSelector } : null,
     createdAt: Date.now(),
   });
-  if (!binding) return { ok: false, error: '选择器未通过校验，未保存绑定。' };
+  if (!binding) return fail('选择器未通过校验，未保存绑定。');
   bindings = bindings.filter((b) => b.pathPrefix !== binding.pathPrefix);
   bindings.push(binding);
   if (bindings.length > MAX_BINDINGS) bindings = bindings.slice(-MAX_BINDINGS);
   await saveBindings();
+  lastBindingError = '';
   return {
     ok: true,
     binding: {
@@ -519,6 +566,8 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
     sendResponse({
       ok: true,
       binding: b ? { pathPrefix: b.pathPrefix, input: !!b.input, createdAt: b.createdAt } : null,
+      lastBindingError,
+      frames: Array.from(frames.values()).filter((fc) => fc.ready).length,
     });
     return true;
   }

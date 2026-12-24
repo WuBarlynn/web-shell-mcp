@@ -69,81 +69,94 @@ export function startPick(step: 'root' | 'input'): Promise<PickResult> {
 
     let done = false;
 
-    const cleanup = () => {
-      if (done) return;
-      done = true;
+    // Single exit path. Removing the overlay must not depend on `done`, or a
+    // failure would leave the overlay and listeners behind forever.
+    function removeUi(): void {
       doc.removeEventListener('mousemove', onMove, true);
       doc.removeEventListener('click', onClick, true);
       doc.removeEventListener('keydown', onKey, true);
       host.remove();
       if (active && active.cancel === cancel) active = null;
-    };
+    }
 
-    const fail = (message: string) => {
+    function finish(fn: () => void): void {
       if (done) return;
       done = true;
-      cleanup();
-      reject(new Error(message));
-    };
+      removeUi();
+      fn();
+    }
 
-    const cancel = (message: string) => fail(message);
+    function fail(message: string): void {
+      finish(() => reject(new Error(message)));
+    }
 
-    const showError = (message: string) => {
+    function cancel(message: string): void {
+      fail(message);
+    }
+
+    function showError(message: string): void {
       hint.className = 'hint error';
       hint.textContent = message;
-    };
+    }
 
-    const draw = (target: HTMLElement) => {
+    function draw(target: HTMLElement): void {
       const rect = target.getBoundingClientRect();
       box.style.display = 'block';
       box.style.left = rect.left + 'px';
       box.style.top = rect.top + 'px';
       box.style.width = Math.max(0, rect.width) + 'px';
       box.style.height = Math.max(0, rect.height) + 'px';
-    };
+    }
 
-    const onMove = (ev: MouseEvent) => {
+    function onMove(ev: MouseEvent): void {
       const target = isHtmlElement(ev.target) ? ev.target : null;
       if (!target) return;
       const candidate = step === 'root' ? candidateOutputRoot(target) : target;
       draw(candidate);
-    };
+    }
 
-    const onKey = (ev: KeyboardEvent) => {
+    function onKey(ev: KeyboardEvent): void {
       if (ev.key !== 'Escape') return;
       ev.preventDefault();
-      ev.stopPropagation();
+      // The page (terminal, modal) must not also handle the cancel key.
+      ev.stopImmediatePropagation();
       if (step === 'input') {
-        cleanup();
-        resolve({ kind: 'input', skipped: true });
+        finish(() => resolve({ kind: 'input', skipped: true }));
       } else {
         fail('PICK_CANCELLED: selection was cancelled');
       }
-    };
+    }
 
-    const onClick = (ev: MouseEvent) => {
+    function onClick(ev: MouseEvent): void {
       ev.preventDefault();
-      ev.stopPropagation();
+      ev.stopImmediatePropagation();
       const raw = isHtmlElement(ev.target) ? ev.target : null;
       if (!raw) return;
       if (step === 'root') {
         const root = candidateOutputRoot(raw);
+        // Clicking the page background must not produce a body-wide binding
+        // that would read menus and buttons as terminal text.
+        if (root === doc.body || root === doc.documentElement) {
+          showError('这里是页面背景：请点击终端输出区域本身');
+          return;
+        }
         const selector = buildSelector(root);
         if (!selector) {
           showError('无法绑定：该区域没有稳定且唯一的定位方式，请点击更具体的终端区域');
           return;
         }
         const rows = domGridRows(root);
-        cleanup();
-        resolve({
-          kind: 'read',
-          selector,
-          preview: {
-            rows: rows.length,
-            chars: rows.reduce((n, r) => n + r.length, 0),
-            matches: doc.querySelectorAll(selector).length,
-          },
-        });
+        finish(() =>
+          resolve({
+            kind: 'read',
+            selector,
+            preview: {
+              rows: rows.length,
+              chars: rows.reduce((n, r) => n + r.length, 0),
+              matches: doc.querySelectorAll(selector).length,
+            },
+          })
+        );
         return;
       }
       if (!isTextInputTarget(raw)) {
@@ -155,9 +168,8 @@ export function startPick(step: 'root' | 'input'): Promise<PickResult> {
         showError('无法绑定：输入框没有稳定且唯一的定位方式');
         return;
       }
-      cleanup();
-      resolve({ kind: 'input', selector });
-    };
+      finish(() => resolve({ kind: 'input', selector }));
+    }
 
     active = { cancel };
     doc.addEventListener('mousemove', onMove, true);
