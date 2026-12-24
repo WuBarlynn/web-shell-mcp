@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.6.2**（2026-12-24）
+- 版本：**v0.6.3**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.6.2 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.2)
+- 发布：[v0.6.3 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.3)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -39,12 +39,12 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.6.2.zip` | 40 KB | `6acbf7eed41076d161a6f57563c3bab0ff249e192828b15649a2907ae4fe106e` |
-| `web-shell-mcp-server-v0.6.2.zip` | 6.4 MB | `c4f6473f6f47aef47912dd4654137278dfbff347e5865c344d37cb36f3c5447e` |
+| `web-shell-mcp-extension-v0.6.3.zip` | 40 KB | `848ef8cebd00ee305e6e19e53b54619eae984e558700daf7a1d069b203d20ae5` |
+| `web-shell-mcp-server-v0.6.3.zip` | 6.4 MB | `1798742d3110542549ff8a40d7c6cd4da56c9a2a78a8581c7ee8cb422ed93a6f` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.2`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.3`。
 
 ### 2.2 验证结果
 
@@ -89,6 +89,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.6.0 | 本次发布 | 本地 SSH 中转：在 127.0.0.1 起 SSH 服务，把当前 web 终端镜像到 W Term / iTerm2 / Xshell / ssh 客户端并回传按键；弹窗新增中转区与深链接 |
 | v0.6.1 | 本次发布 | 新增 `--relay-only`（或 `WSM_RELAY_ONLY=1`）：不启动 MCP stdio，只跑 bridge + SSH 中转，可在没有 MCP 客户端时手动/后台常驻 |
 | v0.6.2 | 本次发布 | 修复 W Term 连接后立刻断开：拒绝 exec 子通道（主机监控），不再把监控命令敲进终端；只支持交互 shell |
+| v0.6.3 | 本次发布 | 改为真正实现 exec：经 `runRelayCommand` 在 web 终端执行监控命令并返回 stdout/退出码，W Term 不再因监控缺失断开 |
 
 ## 4. 开发内容
 
@@ -241,7 +242,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 
 明确不做：颜色、鼠标上报、滚动历史、窗口尺寸同步；中转是文本与光标的镜像，不是 SSH 跳板或第二个 shell。
 
-exec 子通道一律拒绝：W Term 等客户端连接后会开 exec 收集 `/proc/stat` 等主机监控。早期实现把 exec 当成交互会话附着并把监控命令敲进用户 shell，既改变终端内容，又因为没有退出状态导致客户端断开整条连接；现在只接受 `shell`，exec 返回失败由客户端自行降级。
+exec 子通道：W Term 等客户端连接后会开 exec 收集 `/proc/stat` 等主机监控。现在的实现由 `Bridge.runRelayCommand` 在 web 终端里用与 `run_command` 相同的记录协议执行，把 stdout 与退出码写回 exec 通道；不要求目标先「确认可写」，因为调用方是持有本机 token 的本地用户。监控命令会短暂出现在 web 终端中，但不会再导致整条连接断开。
 
 不依赖 MCP 客户端：`node dist/index.js --relay-only`（或 `WSM_RELAY_ONLY=1`）只启动 bridge 与 SSH 中转，不注册 MCP stdio、也不监听 stdin 关闭；适合手动或 `nohup` 常驻。之后若 MCP 客户端再启动同一 server，会以 proxy 身份接入这个常驻进程。
 

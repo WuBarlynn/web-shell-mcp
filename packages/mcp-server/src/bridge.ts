@@ -358,6 +358,8 @@ export class Bridge {
         result = await this.requestSession(String(m.params?.session), method, m.params?.params, Number(m.params?.timeoutMs) || 5000, !!m.params?.verify);
       } else if (m.method === 'runCommand') {
         result = await this.runCommand(String(m.params?.session), m.params?.opts || {}, this.callerIdFor(ws));
+      } else if (m.method === 'runRelayCommand') {
+        result = await this.runRelayCommand(String(m.params?.session), String(m.params?.command ?? ''), Number(m.params?.timeoutMs) || 15000, this.callerIdFor(ws));
       } else if (m.method === 'sendInput') {
         result = await this.sendInput(String(m.params?.session), String(m.params?.data ?? ''), this.callerIdFor(ws));
       } else if (m.method === 'sendInputActions') {
@@ -705,6 +707,42 @@ export class Bridge {
               { scrollback: view.scrollback, ...(view.view ? { view: view.view } : {}), key },
               timeout
             ),
+          send: (data, timeout) => this.request(ws, 'input', { data, key }, timeout),
+          now: () => Date.now(),
+          sleep,
+        }
+      );
+      if (isUncertainResult(result)) this.uncertain.add(targetKey(target));
+      return result;
+    } finally {
+      this.release(target, runId);
+    }
+  }
+
+  /**
+   * Run a command on behalf of the loopback SSH relay's exec channels (used by
+   * local SSH clients for host monitoring). Same completion protocol and lease
+   * as run_command, but no shell confirmation: the caller is the local user who
+   * already authenticated with the pairing token.
+   */
+  async runRelayCommand(session: string, command: string, timeoutMs = 15000, callerId = 0): Promise<RunResult> {
+    if (this.proxyMode) {
+      if (!this.proxyWs) throw new Error('bridge owner is reconnecting; retry in a moment');
+      return (await this.fwd('runRelayCommand', { session, command, timeoutMs }, Math.max(1, timeoutMs) + 30000)) as RunResult;
+    }
+    if (!command.trim()) throw new Error('COMMAND_EMPTY: the relay exec command is empty.');
+    if (command.length > 8192) throw new Error('COMMAND_TOO_LONG: the relay exec command exceeds 8192 characters.');
+    const target = this.registry.resolve(session);
+    const runId = newRunId();
+    this.acquire(target, runId, callerId, timeoutMs);
+    try {
+      const ws = this.browserFor(target);
+      const key = wireKey(target, this.clientProto.get(target.clientId) ?? 1);
+      const result = await runShellCommand(
+        { command, timeoutMs, runId },
+        {
+          snapshot: (view, timeout): Promise<RunnerSnapshot> =>
+            this.request(ws, 'snapshot', { scrollback: view.scrollback, ...(view.view ? { view: view.view } : {}), key }, timeout),
           send: (data, timeout) => this.request(ws, 'input', { data, key }, timeout),
           now: () => Date.now(),
           sleep,

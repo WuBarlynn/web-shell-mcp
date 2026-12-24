@@ -26,6 +26,12 @@ export interface RelayBridge {
   listSessions(): Promise<SessionInfo[]>;
   requestSession(session: string, method: string, params: any, timeoutMs?: number, verify?: boolean): Promise<any>;
   sendInput(session: string, data: string, callerId?: number): Promise<any>;
+  /** Same completion protocol as run_command, without the shell-confirmation gate. */
+  runRelayCommand(
+    session: string,
+    command: string,
+    timeoutMs?: number
+  ): Promise<{ ok?: boolean; output?: string; exit_code?: number | null; error_code?: string; timed_out?: boolean }>;
 }
 
 export interface RelayInfo {
@@ -248,16 +254,12 @@ export class TerminalRelay {
         session.on('shell', (acceptShell: () => ServerChannel) => {
           this.attach(acceptShell(), username);
         });
-        // Clients like W Term open an exec channel right after the shell to
-        // collect host stats. The relay only mirrors an interactive terminal,
-        // so refuse the request: typing a monitoring command into the user's
-        // shell and never sending an exit status makes the client drop the
-        // whole SSH connection.
-        session.on('exec', (_acceptExec: () => ServerChannel, reject: () => void) => {
-          this.opts.log?.('refused an exec request (the relay mirrors an interactive shell only)');
-          try {
-            reject();
-          } catch {}
+        // Clients like W Term open a short exec channel right after the shell
+        // to collect host stats. Refusing it makes the client drop the whole
+        // connection, so run the command through the web terminal and return
+        // its real output and exit status instead.
+        session.on('exec', (acceptExec: () => ServerChannel, _reject: () => void, info: { command?: string }) => {
+          this.runExec(acceptExec(), username, String(info?.command || ''));
         });
       });
     });
@@ -266,6 +268,33 @@ export class TerminalRelay {
     client.on('close', () => {
       this.connections.delete(client);
     });
+  }
+
+  /** One-shot exec channel: run in the web terminal, return output and status. */
+  private runExec(channel: ServerChannel, username: string, command: string): void {
+    const finish = (code: number, out: string, err?: string) => {
+      try {
+        if (out) channel.write(out.endsWith('\n') ? out : out + '\n');
+      } catch {}
+      try {
+        if (err) channel.stderr.write(err.endsWith('\n') ? err : err + '\n');
+      } catch {}
+      try {
+        channel.exit(code);
+        channel.end();
+      } catch {}
+    };
+    void (async () => {
+      try {
+        const chosen = pickSession(username, await this.opts.bridge.listSessions()).session;
+        const result = await this.opts.bridge.runRelayCommand(chosen, command, 15000);
+        const output = String(result?.output ?? '').slice(0, 65536);
+        const code = result?.timed_out ? 124 : typeof result?.exit_code === 'number' ? result.exit_code : result?.ok ? 0 : 1;
+        finish(code, output, result?.error_code ? `[relay] ${result.error_code}` : undefined);
+      } catch (e: any) {
+        finish(1, '', `[relay] ${String(e?.message || e)}`);
+      }
+    })();
   }
 
   private attach(channel: ServerChannel, username: string): void {

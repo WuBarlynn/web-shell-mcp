@@ -1,6 +1,6 @@
 {
   "name": "@web-shell-mcp/extension",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit && node ../../scripts/build-extension.mjs"
