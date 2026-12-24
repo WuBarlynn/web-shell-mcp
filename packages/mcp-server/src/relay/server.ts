@@ -153,6 +153,9 @@ export class TerminalRelay {
   private connections = new Set<Connection>();
   private boundPort = 0;
   private started = false;
+  // Exec commands share the terminal write path; queue them so a concurrent
+  // monitoring request cannot fail with SESSION_BUSY and kill the client.
+  private execQueue: Promise<void> = Promise.resolve();
 
   constructor(private opts: RelayOptions) {}
 
@@ -209,14 +212,17 @@ export class TerminalRelay {
     this.connections.add(client);
     let username = 'relay';
     let authed = false;
+    this.opts.log?.('ssh client connected');
 
     client.on('authentication', (ctx) => {
       if (ctx.username) username = ctx.username;
       if (ctx.method === 'password') {
         if (tokenMatches(String(ctx.password || ''), this.opts.token)) {
           authed = true;
+          this.opts.log?.(`password authentication accepted for ${username}`);
           ctx.accept();
         } else {
+          this.opts.log?.('password authentication rejected');
           ctx.reject(['password', 'keyboard-interactive']);
         }
         return;
@@ -225,13 +231,16 @@ export class TerminalRelay {
         ctx.prompt([{ prompt: 'Password: ', echo: false }], (answers: string[]) => {
           if (tokenMatches(String(answers?.[0] || ''), this.opts.token)) {
             authed = true;
+            this.opts.log?.(`keyboard-interactive authentication accepted for ${username}`);
             ctx.accept();
           } else {
+            this.opts.log?.('keyboard-interactive authentication rejected');
             ctx.reject(['password', 'keyboard-interactive']);
           }
         });
         return;
       }
+      this.opts.log?.(`authentication method rejected: ${ctx.method}`);
       ctx.reject(['password', 'keyboard-interactive']);
     });
 
@@ -245,13 +254,24 @@ export class TerminalRelay {
         let pty: PseudoTtyInfo | undefined;
         session.on('pty', (acceptPty: () => void, _reject: () => void, info: PseudoTtyInfo) => {
           pty = info;
+          this.opts.log?.(`pty requested: ${info?.term || '?'} ${info?.cols || 0}x${info?.rows || 0}`);
           acceptPty();
         });
-        session.on('window-change', (acceptChange: () => void) => {
+        session.on('window-change', (acceptChange: () => void, _reject: () => void, info: { cols?: number; rows?: number }) => {
           acceptChange();
           void pty;
+          this.opts.log?.(`window-change: ${info?.cols || 0}x${info?.rows || 0}`);
+        });
+        // Accept environment requests: clients that treat a refused env request
+        // as fatal would otherwise drop the whole connection right after login.
+        session.on('env', (acceptEnv: () => void) => {
+          acceptEnv?.();
+        });
+        session.on('signal', (acceptSignal: () => void) => {
+          acceptSignal?.();
         });
         session.on('shell', (acceptShell: () => ServerChannel) => {
+          this.opts.log?.('shell requested');
           this.attach(acceptShell(), username);
         });
         // Clients like W Term open a short exec channel right after the shell
@@ -259,14 +279,30 @@ export class TerminalRelay {
         // connection, so run the command through the web terminal and return
         // its real output and exit status instead.
         session.on('exec', (acceptExec: () => ServerChannel, _reject: () => void, info: { command?: string }) => {
-          this.runExec(acceptExec(), username, String(info?.command || ''));
+          const command = String(info?.command || '');
+          this.opts.log?.(`exec requested (${command.length} bytes)`);
+          this.runExec(acceptExec(), username, command);
         });
       });
     });
 
-    client.on('error', () => {});
+    // Answer liveness probes so the client does not mark the relay as dead.
+    (client as any).on('request', (accept: any, reject: any, name: string) => {
+      if (name === 'keepalive@openssh.com') {
+        try {
+          accept?.();
+        } catch {}
+        return;
+      }
+      try {
+        reject?.();
+      } catch {}
+    });
+
+    client.on('error', (e: Error) => this.opts.log?.(`ssh client error: ${e?.message || e}`));
     client.on('close', () => {
       this.connections.delete(client);
+      this.opts.log?.('ssh client disconnected');
     });
   }
 
@@ -284,17 +320,21 @@ export class TerminalRelay {
         channel.end();
       } catch {}
     };
-    void (async () => {
+    const run = async () => {
       try {
         const chosen = pickSession(username, await this.opts.bridge.listSessions()).session;
         const result = await this.opts.bridge.runRelayCommand(chosen, command, 15000);
         const output = String(result?.output ?? '').slice(0, 65536);
         const code = result?.timed_out ? 124 : typeof result?.exit_code === 'number' ? result.exit_code : result?.ok ? 0 : 1;
+        this.opts.log?.(`exec finished: code=${code} bytes=${output.length}`);
         finish(code, output, result?.error_code ? `[relay] ${result.error_code}` : undefined);
       } catch (e: any) {
-        finish(1, '', `[relay] ${String(e?.message || e)}`);
+        const message = String(e?.message || e);
+        this.opts.log?.(`exec failed: ${message.slice(0, 200)}`);
+        finish(1, '', `[relay] ${message}`);
       }
-    })();
+    };
+    this.execQueue = this.execQueue.then(run, run).catch(() => {});
   }
 
   private attach(channel: ServerChannel, username: string): void {
@@ -304,6 +344,7 @@ export class TerminalRelay {
     let session = '';
     let closed = false;
     let timer: NodeJS.Timeout | null = null;
+    let staleAttempts = 0;
     let lastHint = { text: '', at: 0 };
 
     const write = (text: string) => {
@@ -326,6 +367,7 @@ export class TerminalRelay {
       if (closed) return;
       closed = true;
       if (timer) clearTimeout(timer);
+      this.opts.log?.(`shell channel closed${message ? `: ${message.slice(0, 200)}` : ''}`);
       if (message) write(`\r\n${message}\r\n`);
       write(painter.stop());
       try {
@@ -361,6 +403,7 @@ export class TerminalRelay {
         return;
       }
       if (closed) return;
+      this.opts.log?.(`shell mirroring ${session}`);
       write(painter.start());
       for (const text of queued.splice(0)) forward(text);
 
@@ -370,6 +413,7 @@ export class TerminalRelay {
         try {
           const snap = await this.opts.bridge.requestSession(session, 'snapshot', { view: 'viewport' }, 3000);
           if (closed) return;
+          staleAttempts = 0;
           write(painter.render(toFrame(snap)));
           const mode = String(snap?.mode || '');
           // Canvas and hterm reads walk the page DOM/model; poll them slower.
@@ -377,6 +421,19 @@ export class TerminalRelay {
         } catch (e: any) {
           const message = String(e?.message || e);
           if (errorCode(message) === 'STALE_SESSION') {
+            // A reload replaces the document id. Re-pick the terminal instead of
+            // dropping the SSH session; only give up after repeated failures.
+            staleAttempts++;
+            this.opts.log?.(`stale session (attempt ${staleAttempts}): ${message.slice(0, 160)}`);
+            if (staleAttempts <= 3) {
+              try {
+                session = pickSession(username, await this.opts.bridge.listSessions()).session;
+                painter.invalidate();
+                hint('会话已刷新，正在重新附着…');
+                timer = setTimeout(() => void tick(), 500);
+                return;
+              } catch {}
+            }
             end('[relay] 会话已失效（页面刷新或窗口关闭），请重新连接。');
             return;
           }

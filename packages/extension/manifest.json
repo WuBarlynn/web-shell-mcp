@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Web Shell MCP Bridge",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Exposes terminals on any http/https web page (web bastion hosts, ttyd, etc.) to the local Web Shell MCP server.",
   "minimum_chrome_version": "120",
   "permissions": [
