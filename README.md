@@ -87,6 +87,7 @@ ssh -p 47654 relay@127.0.0.1     # 密码 = ~/.web-shell-mcp/config.json 里的 
 - 扩展弹窗「本地 SSH 中转」区会显示端口，并提供 `wterm://connect?...`、`ssh://`、`xshell://`、`iterm2://` 深链接按钮；深链接只带主机元数据，不含密码，且需要对应工具注册了该协议，未生效时用「复制命令」。
 - 配置：`~/.web-shell-mcp/config.json` 里 `relayEnabled`（默认 `true`）与 `relayPort`（默认 `47654`，不能与 `port` 相同）。首次启动会在同目录生成 `relay_host_key`（0600）。
 - 只镜像文本与光标：不还原颜色、鼠标上报、滚动历史、窗口尺寸变化；`vim`/`less` 等全屏程序会按当前视口重绘。
+- 只支持交互 shell：客户端用 exec 子通道跑主机监控（例如 W Term 连接后自动执行的 `/proc/stat` 统计）会被直接拒绝，不会把监控命令敲进你的终端，也不会因此断开交互会话。
 
 ### 不装 MCP 客户端也能用
 

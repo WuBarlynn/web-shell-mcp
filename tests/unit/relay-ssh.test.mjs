@@ -133,6 +133,36 @@ test('the relay mirrors the web viewport and forwards keystrokes', async (t) => 
   await waitUntil(() => relay.info().clients === 0, 3000, 'client removed on disconnect');
 });
 
+test('exec requests are refused so client monitoring cannot break the shell', async (t) => {
+  const { bridge, inputs } = mockBridge();
+  const { relay, info, dir } = await startRelay(bridge);
+  t.after(() => {
+    relay.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const conn = await connect(info.port);
+  const stream = await openShell(conn);
+  let out = '';
+  stream.on('data', (d) => {
+    out += d.toString();
+  });
+  await waitUntil(() => out.includes('mirror-line-1'), 5000, 'mirror before exec');
+
+  // W Term and similar clients open an exec channel for host monitoring; it
+  // must be refused instead of typing the monitoring command into the shell.
+  const execError = await new Promise((resolve) => {
+    conn.exec("sh -c 'head -1 /proc/stat'", (e) => resolve(e));
+  });
+  assert.ok(execError instanceof Error, 'exec is refused', execError && execError.message);
+  assert.ok(!inputs.join('').includes('/proc/stat'), 'the monitoring command never reaches the shell');
+
+  stream.write('echo still-here\r');
+  await waitUntil(() => inputs.join('') === 'echo still-here\r', 5000, 'the shell survives a refused exec');
+  assert.equal(relay.info().clients, 1, 'the SSH connection stays open');
+  conn.end();
+});
+
 test('a wrong password is rejected and an unknown session id is reported', async (t) => {
   const { bridge } = mockBridge();
   const { relay, info, dir } = await startRelay(bridge);

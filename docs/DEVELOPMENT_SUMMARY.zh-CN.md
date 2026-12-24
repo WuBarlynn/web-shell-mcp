@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.6.1**（2026-12-24）
+- 版本：**v0.6.2**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.6.1 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.1)
+- 发布：[v0.6.2 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.2)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -39,12 +39,12 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.6.1.zip` | 40 KB | `59692cfcbbe2297a4c03d2d426e2dbe0ee4e3eccc8595a827f71e41f27fe781b` |
-| `web-shell-mcp-server-v0.6.1.zip` | 6.4 MB | `6dc18029b4c16347e7ebc2a08f39f9a6b286fbe58a601300f486f679993b2bd0` |
+| `web-shell-mcp-extension-v0.6.2.zip` | 40 KB | `6acbf7eed41076d161a6f57563c3bab0ff249e192828b15649a2907ae4fe106e` |
+| `web-shell-mcp-server-v0.6.2.zip` | 6.4 MB | `c4f6473f6f47aef47912dd4654137278dfbff347e5865c344d37cb36f3c5447e` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.1`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.2`。
 
 ### 2.2 验证结果
 
@@ -88,6 +88,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.5.1 | 本次发布 | 修复手动绑定：`activeTab` 读取当前标签、页面钩子预检、失败原因持久显示、Esc 真正取消并移除覆盖层、拒绝整页背景选择 |
 | v0.6.0 | 本次发布 | 本地 SSH 中转：在 127.0.0.1 起 SSH 服务，把当前 web 终端镜像到 W Term / iTerm2 / Xshell / ssh 客户端并回传按键；弹窗新增中转区与深链接 |
 | v0.6.1 | 本次发布 | 新增 `--relay-only`（或 `WSM_RELAY_ONLY=1`）：不启动 MCP stdio，只跑 bridge + SSH 中转，可在没有 MCP 客户端时手动/后台常驻 |
+| v0.6.2 | 本次发布 | 修复 W Term 连接后立刻断开：拒绝 exec 子通道（主机监控），不再把监控命令敲进终端；只支持交互 shell |
 
 ## 4. 开发内容
 
@@ -239,6 +240,8 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 - 弹窗：显示 `ssh -p <port> relay@127.0.0.1`、复制命令/密码，以及 `wterm://connect?...`、`ssh://`、`xshell://`、`iterm2://` 深链接按钮。深链接只带主机元数据，不含密码，协议由本机工具决定是否注册。
 
 明确不做：颜色、鼠标上报、滚动历史、窗口尺寸同步；中转是文本与光标的镜像，不是 SSH 跳板或第二个 shell。
+
+exec 子通道一律拒绝：W Term 等客户端连接后会开 exec 收集 `/proc/stat` 等主机监控。早期实现把 exec 当成交互会话附着并把监控命令敲进用户 shell，既改变终端内容，又因为没有退出状态导致客户端断开整条连接；现在只接受 `shell`，exec 返回失败由客户端自行降级。
 
 不依赖 MCP 客户端：`node dist/index.js --relay-only`（或 `WSM_RELAY_ONLY=1`）只启动 bridge 与 SSH 中转，不注册 MCP stdio、也不监听 stdin 关闭；适合手动或 `nohup` 常驻。之后若 MCP 客户端再启动同一 server，会以 proxy 身份接入这个常驻进程。
 

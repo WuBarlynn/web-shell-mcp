@@ -248,8 +248,16 @@ export class TerminalRelay {
         session.on('shell', (acceptShell: () => ServerChannel) => {
           this.attach(acceptShell(), username);
         });
-        session.on('exec', (acceptExec: () => ServerChannel, _reject: () => void, info: { command?: string }) => {
-          this.attach(acceptExec(), username, String(info?.command || ''));
+        // Clients like W Term open an exec channel right after the shell to
+        // collect host stats. The relay only mirrors an interactive terminal,
+        // so refuse the request: typing a monitoring command into the user's
+        // shell and never sending an exit status makes the client drop the
+        // whole SSH connection.
+        session.on('exec', (_acceptExec: () => ServerChannel, reject: () => void) => {
+          this.opts.log?.('refused an exec request (the relay mirrors an interactive shell only)');
+          try {
+            reject();
+          } catch {}
         });
       });
     });
@@ -260,7 +268,7 @@ export class TerminalRelay {
     });
   }
 
-  private attach(channel: ServerChannel, username: string, execCommand?: string): void {
+  private attach(channel: ServerChannel, username: string): void {
     const painter = new ScreenPainter();
     const decoder = new StringDecoder('utf8');
     const queued: string[] = [];
@@ -326,11 +334,6 @@ export class TerminalRelay {
       if (closed) return;
       write(painter.start());
       for (const text of queued.splice(0)) forward(text);
-      if (execCommand) {
-        void this.opts.bridge.sendInput(session, execCommand + '\r').catch((e: any) => {
-          hint(writeHint(String(e?.message || e)));
-        });
-      }
 
       const tick = async () => {
         if (closed) return;
