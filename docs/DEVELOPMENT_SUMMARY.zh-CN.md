@@ -233,7 +233,7 @@ xterm 实例缓存只在实例仍拥有该元素时复用；dispose 后在同一
 - `server.ts`：基于 `ssh2` 的 SSH 服务端，只监听 `127.0.0.1:47654`（`relayPort` 可配）；密码为本机配对 token（sha256 常数时间比较），支持 password 与 keyboard-interactive；主机密钥首次生成到 `~/.web-shell-mcp/relay_host_key`（0600）。不开放端口转发、SFTP、agent 转发或 subsystem。
 - 用户名即目标：`relay` 选第一个已确认终端（否则第一个），`s_...` 精确指定 `list_sessions` 句柄；通过同一 `Bridge` 的 `listSessions` / `requestSession('snapshot')` / `sendInput` 访问终端，因此 owner/proxy、写锁、`STALE_SESSION` 语义与 MCP 工具完全一致。
 - 输出：按 150ms（canvas/hterm 300ms）轮询可见区快照，`ScreenPainter` 做行级 diff，只重绘变化的行；进入本地备用屏、关闭自动换行，光标位置取自 web 终端；文本先剥离 C0/C1 控制字符，页面内容无法向本地终端注入转义序列。
-- 输入：SSH 通道数据经 `StringDecoder` 解码后原样转发，分片上限 16 KiB；`SESSION_BUSY` / `RUN_UNCERTAIN` / `STALE_SESSION` 等错误以中文提示写回通道，不清屏、不断流。
+- 输入：SSH 通道数据经 `StringDecoder` 解码后原样转发，分片上限 16 KiB；`SESSION_BUSY` / `RUN_UNCERTAIN` / `STALE_SESSION` 等错误以中文提示写回通道，不清屏、不断流。多个客户端可同时连接，但写入会交替，建议一次只连一个。
 - 状态下发：bridge 在 `welcome` 后推送 `{type:'relayInfo', enabled, port, clients}`，启动 relay 后再广播一次；扩展缓存后在弹窗显示端口和命令。
 - 弹窗：显示 `ssh -p <port> relay@127.0.0.1`、复制命令/密码，以及 `wterm://connect?...`、`ssh://`、`xshell://`、`iterm2://` 深链接按钮。深链接只带主机元数据，不含密码，协议由本机工具决定是否注册。
 
