@@ -131,6 +131,13 @@ test('the relay mirrors the web viewport and forwards keystrokes', async (t) => 
   assert.match(out, /\x1b\[\?1049h/, 'the relay uses the alternate screen');
   assert.match(out, /\x1b\[3;4H/, 'the web cursor position is reproduced');
 
+  // A window-change request carries wantReply=false, so ssh2 passes no accept
+  // callback. Calling it unconditionally used to throw and kill the connection
+  // right after W Term connected.
+  stream.setWindow(40, 120, 0, 0);
+  await sleep(100);
+  assert.equal(relay.info().clients, 1, 'window-change keeps the SSH connection alive');
+
   stream.write('echo hi\r');
   await waitUntil(() => inputs.join('') === 'echo hi\r', 5000, 'forwarded keystrokes');
   assert.equal(relay.info().clients, 1, 'the relay counts the connected client');

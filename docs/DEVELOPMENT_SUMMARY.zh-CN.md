@@ -1,8 +1,8 @@
 # Web Shell MCP 开发总结
 
-- 版本：**v0.6.4**（2026-12-24）
+- 版本：**v0.6.5**（2026-12-24）
 - 仓库：`WuBarlynn/web-shell-mcp`，分支 `main`
-- 发布：[v0.6.4 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.4)
+- 发布：[v0.6.5 Release](https://github.com/WuBarlynn/web-shell-mcp/releases/tag/v0.6.5)
 - 基线：`cac7608`（v0.1.2）；本轮开发提交范围 `2425f0c` → `v0.4.0`
 - 文档定位：面向维护者，汇总架构、已实现能力、测试证据、已知限制和后续任务。协议细节与产品验证计划仍以 `docs/DEEPSEEK_HANDOFF.zh-CN.md` 为准；v0.4.0 的 R01–R11 整改以 `V0.3.0_VALIDATION_AND_NEXT_STEPS.zh-CN.md` 为准。
 
@@ -39,12 +39,12 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 
 | 文件 | 大小 | SHA256 |
 | --- | ---: | --- |
-| `web-shell-mcp-extension-v0.6.4.zip` | 40 KB | `00b361c978ca33baddc23d57ada7887f6c86892d82df4ca42cf6ac20d2304292` |
-| `web-shell-mcp-server-v0.6.4.zip` | 6.4 MB | `d95a1427a0a1fd215af70cfc32af86a369fa57f5d46617f6e372d728256ad762` |
+| `web-shell-mcp-extension-v0.6.5.zip` | 40 KB | `434d99cab8d4e4b86d7eda67c4180b29db9c8eadbbdae38f53d53b2daf37c306` |
+| `web-shell-mcp-server-v0.6.5.zip` | 6.4 MB | `d5af53309df500ed06fc7fb19d54fa76d5ceb1a52476cbe4b41f7cc215019e1a` |
 
 扩展 ZIP 只包含 `manifest.json`、`popup.html`、`options.html`、`dist/*.js` 和图标，不含源码、开发依赖或外部脚本。server ZIP 内置运行依赖，已在隔离 `HOME` 下验证可独立启动并监听桥。
 
-版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.4`。
+版本号在根 `package.json`、`packages/mcp-server/package.json`、`packages/extension/package.json`、`packages/extension/manifest.json` 与 `package-lock.json` 中一致，均为 `0.6.5`。
 
 ### 2.2 验证结果
 
@@ -91,6 +91,7 @@ AI 客户端 ──stdio──> @web-shell-mcp/server（MCP server + 本地 WS b
 | v0.6.2 | 本次发布 | 修复 W Term 连接后立刻断开：拒绝 exec 子通道（主机监控），不再把监控命令敲进终端；只支持交互 shell |
 | v0.6.3 | 本次发布 | 改为真正实现 exec：经 `runRelayCommand` 在 web 终端执行监控命令并返回 stdout/退出码，W Term 不再因监控缺失断开 |
 | v0.6.4 | 本次发布 | 中转诊断与兼容加固：接受 env/signal/keepalive 请求、exec 串行化、STALE 自动重新附着，并记录连接/认证/pty/shell/exec/通道关闭日志 |
+| v0.6.5 | 本次发布 | 修复 W Term 连接后崩溃：`window-change` 请求的 `wantReply=false` 时 ssh2 不提供 accept 回调，无条件调用会抛异常并断开整条连接 |
 
 ## 4. 开发内容
 

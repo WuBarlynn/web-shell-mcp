@@ -252,23 +252,33 @@ export class TerminalRelay {
       client.on('session', (accept) => {
         const session = accept();
         let pty: PseudoTtyInfo | undefined;
-        session.on('pty', (acceptPty: () => void, _reject: () => void, info: PseudoTtyInfo) => {
+        session.on('pty', (acceptPty?: () => void, _reject?: () => void, info?: PseudoTtyInfo) => {
           pty = info;
           this.opts.log?.(`pty requested: ${info?.term || '?'} ${info?.cols || 0}x${info?.rows || 0}`);
-          acceptPty();
+          try {
+            acceptPty?.();
+          } catch {}
         });
-        session.on('window-change', (acceptChange: () => void, _reject: () => void, info: { cols?: number; rows?: number }) => {
-          acceptChange();
+        // window-change usually has wantReply=false, so ssh2 passes no accept
+        // callback; calling it unconditionally threw and killed the connection.
+        session.on('window-change', (acceptChange?: () => void, _reject?: () => void, info?: { cols?: number; rows?: number }) => {
+          try {
+            acceptChange?.();
+          } catch {}
           void pty;
           this.opts.log?.(`window-change: ${info?.cols || 0}x${info?.rows || 0}`);
         });
         // Accept environment requests: clients that treat a refused env request
         // as fatal would otherwise drop the whole connection right after login.
-        session.on('env', (acceptEnv: () => void) => {
-          acceptEnv?.();
+        session.on('env', (acceptEnv?: () => void) => {
+          try {
+            acceptEnv?.();
+          } catch {}
         });
-        session.on('signal', (acceptSignal: () => void) => {
-          acceptSignal?.();
+        session.on('signal', (acceptSignal?: () => void) => {
+          try {
+            acceptSignal?.();
+          } catch {}
         });
         session.on('shell', (acceptShell: () => ServerChannel) => {
           this.opts.log?.('shell requested');
