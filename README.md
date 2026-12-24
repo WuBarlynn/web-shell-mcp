@@ -88,6 +88,28 @@ ssh -p 47654 relay@127.0.0.1     # 密码 = ~/.web-shell-mcp/config.json 里的 
 - 配置：`~/.web-shell-mcp/config.json` 里 `relayEnabled`（默认 `true`）与 `relayPort`（默认 `47654`，不能与 `port` 相同）。首次启动会在同目录生成 `relay_host_key`（0600）。
 - 只镜像文本与光标：不还原颜色、鼠标上报、滚动历史、窗口尺寸变化；`vim`/`less` 等全屏程序会按当前视口重绘。
 
+### 不装 MCP 客户端也能用
+
+中转和 MCP 跑在同一个进程里，但**不依赖 MCP 客户端**。手动启动（保持窗口打开）：
+
+```bash
+node "/解压目录/web-shell-mcp-server-vX.Y.Z/dist/index.js" --relay-only
+```
+
+后台常驻（关掉终端也不退出）：
+
+```bash
+nohup node "/解压目录/web-shell-mcp-server-vX.Y.Z/dist/index.js" --relay-only > /tmp/web-shell-mcp.log 2>&1 &
+```
+
+也可以设置环境变量 `WSM_RELAY_ONLY=1` 代替 `--relay-only`。
+
+前提只有两个：扩展弹窗里填了同一份 `port` / `token`（状态变绿），浏览器里打开了终端页。之后：
+
+- 本地 SSH 工具直接用 `ssh -p 47654 relay@127.0.0.1`；
+- 如果之后还想让 AI 用 MCP 工具，让 MCP 客户端再启动同一个 server 即可，它会以 proxy 身份接入这个已在运行的进程，五个工具照常可用；
+- 这个常驻进程退出前，MCP 客户端启动的进程不会抢占端口。
+
 ## 安装
 
 ### 从 Release 安装（免构建）
